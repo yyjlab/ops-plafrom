@@ -1,0 +1,12 @@
+fastapi==0.115.5
+uvicorn[standard]==0.32.1
+pydantic==2.10.3
+pydantic-settings==2.6.1
+sqlalchemy==2.0.36
+pymysql==1.1.1
+python-jose[cryptography]==3.3.0
+apscheduler==3.10.4
+kubernetes==31.0.0
+huaweicloudsdkecs==3.1.187
+huaweicloudsdkces==3.1.180
+huaweicloudsdkswr==3.1.187

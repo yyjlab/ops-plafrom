@@ -1,0 +1,99 @@
+import os
+from pathlib import Path
+from urllib.parse import quote_plus
+from pydantic import field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_APP_ENV = os.getenv("APP_ENV", "dev")
+_BACKEND_ROOT = Path(__file__).resolve().parents[2]
+
+
+class Settings(BaseSettings):
+    app_env: str = "dev"
+
+    # 平台唯一数据库：用户、任务、资源、发布记录及审计日志均存储于此。
+    db_host: str = "127.0.0.1"
+    db_port: int = 3306
+    db_user: str = "root"
+    db_password: str = ""
+    db_name: str = "ops"
+    db_sql_echo: bool = False
+
+    # JWT
+    secret_key: str = "change-me-in-production"
+    token_expire_seconds: int = 86400
+
+    # 首个系统管理员仅在数据库尚无用户时创建。
+    initial_admin_username: str = ""
+    initial_admin_password: str = ""
+    initial_admin_name: str = "系统管理员"
+
+    # Jenkins credentials are environment-specific and never exposed through APIs or logs.
+    jenkins_pre_url: str = ""
+    jenkins_pre_username: str = ""
+    jenkins_pre_password: str = ""
+    jenkins_pre_timeout_seconds: int = 20
+    jenkins_pre_verify_tls: bool = False
+    jenkins_pre_frontend_interval_seconds: int = 60
+    jenkins_pre_backend_interval_seconds: int = 20
+    jenkins_prod_url: str = ""
+    jenkins_prod_username: str = ""
+    jenkins_prod_password: str = ""
+    jenkins_prod_timeout_seconds: int = 20
+    jenkins_prod_verify_tls: bool = True
+    jenkins_prod_frontend_interval_seconds: int = 60
+    jenkins_prod_backend_interval_seconds: int = 60
+    k8s_prod_namespace: str = "default"
+    k8s_prod_rollout_timeout_seconds: int = 600
+
+    # Huawei Cloud SWR settings for production image releases.
+    huawei_swr_ak: str = ""
+    huawei_swr_sk: str = ""
+    huawei_swr_region: str = "cn-south-1"
+    huawei_swr_namespace: str = ""
+    huawei_swr_registry: str = "swr.cn-south-1.myhuaweicloud.com"
+    task_timeout_seconds: int = 300
+    cors_origins: str = "http://localhost:9090"
+
+    # K8s kubeconfig 路径（按环境），留空则使用集群内/默认配置
+    k8s_kubeconfig_test: str = ""
+    k8s_kubeconfig_pre: str = ""
+    k8s_kubeconfig_prod: str = ""
+
+    # Huawei Cloud ECS inventory synchronization. Keep AK/SK in the local
+    # environment file or production secret store; never commit them.
+    huawei_ecs_sync_enabled: bool = False
+    huawei_ecs_ak: str = ""
+    huawei_ecs_sk: str = ""
+    huawei_ecs_region: str = "cn-south-1"
+    huawei_ecs_project_ids: str = ""
+    huawei_ecs_page_size: int = 200
+    huawei_idle_sync_enabled: bool = True
+    huawei_idle_threshold_percent: float = 30
+    huawei_idle_sync_interval_days: int = 3
+
+    model_config = SettingsConfigDict(
+        # Resolve from the backend project, not the shell working directory.
+        # This keeps ``python manage.py`` and ``python ops-backend/manage.py``
+        # consistent when launched from different directories.
+        env_file=_BACKEND_ROOT / f".env.{_APP_ENV}",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    @field_validator("k8s_kubeconfig_test", "k8s_kubeconfig_pre", "k8s_kubeconfig_prod")
+    @classmethod
+    def resolve_kubeconfig_path(cls, value: str) -> str:
+        if not value:
+            return value
+        path = Path(value).expanduser()
+        return str(path if path.is_absolute() else _BACKEND_ROOT / path)
+
+    @property
+    def db_url(self) -> str:
+        return (
+            f"mysql+pymysql://{quote_plus(self.db_user)}:{quote_plus(self.db_password)}"
+            f"@{self.db_host}:{self.db_port}/{self.db_name}?charset=utf8mb4"
+        )
+
+settings = Settings()

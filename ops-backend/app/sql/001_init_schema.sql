@@ -1,0 +1,258 @@
+-- 运维平台 MySQL 8 初始化脚本
+-- 执行前请先选择目标数据库，例如：USE ops;
+-- 本文件仅用于新环境建表，不包含 ALTER TABLE，也不写入初始管理员密码。
+-- 首个系统管理员由后端启动时读取 INITIAL_ADMIN_* 环境变量创建。
+
+SET NAMES utf8mb4;
+
+CREATE TABLE IF NOT EXISTS `role` (
+  `id` INT NOT NULL AUTO_INCREMENT COMMENT '角色主键',
+  `name` VARCHAR(50) NOT NULL COMMENT '角色编码，例如 system_admin、normal_user',
+  `description` VARCHAR(255) NOT NULL DEFAULT '' COMMENT '角色说明',
+  `create_user` BIGINT DEFAULT NULL COMMENT '创建人',
+  `create_time` DATETIME DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+  `update_user` BIGINT DEFAULT NULL COMMENT '更新人',
+  `update_time` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_role_name` (`name`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='角色表';
+
+CREATE TABLE IF NOT EXISTS `user` (
+  `id` INT NOT NULL AUTO_INCREMENT COMMENT '用户主键',
+  `username` VARCHAR(50) NOT NULL COMMENT '登录用户名',
+  `password` VARCHAR(255) NOT NULL COMMENT '密码哈希值，不保存明文密码',
+  `real_name` VARCHAR(100) NOT NULL DEFAULT '' COMMENT '用户姓名或显示名称',
+  `is_disabled` TINYINT NOT NULL DEFAULT 1 COMMENT '是否启用：1启用 0禁用',
+  `last_login_time` DATETIME DEFAULT NULL COMMENT '最近一次登录时间',
+  `last_login_ip` VARCHAR(50) NOT NULL DEFAULT '' COMMENT '最近一次登录客户端 IP',
+  `create_user` BIGINT DEFAULT NULL COMMENT '创建人',
+  `create_time` DATETIME DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+  `update_user` BIGINT DEFAULT NULL COMMENT '更新人',
+  `update_time` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_user_username` (`username`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='用户表';
+
+CREATE TABLE IF NOT EXISTS `user_role` (
+  `user_id` INT NOT NULL COMMENT '用户主键，关联 user.id',
+  `role_id` INT NOT NULL COMMENT '角色主键，关联 role.id',
+  `create_user` BIGINT DEFAULT NULL COMMENT '创建人',
+  `create_time` DATETIME DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+  `update_user` BIGINT DEFAULT NULL COMMENT '更新人',
+  `update_time` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+  PRIMARY KEY (`user_id`, `role_id`),
+  CONSTRAINT `fk_user_role_user` FOREIGN KEY (`user_id`) REFERENCES `user` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_user_role_role` FOREIGN KEY (`role_id`) REFERENCES `role` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='用户角色关联表';
+
+CREATE TABLE IF NOT EXISTS `application` (
+  `id` INT NOT NULL AUTO_INCREMENT COMMENT '应用服务主键',
+  `name` VARCHAR(100) NOT NULL COMMENT '服务名称',
+  `description` VARCHAR(500) NOT NULL DEFAULT '' COMMENT '备注',
+  `project_name` VARCHAR(100) NOT NULL DEFAULT '' COMMENT '项目名称',
+  `project_owner` VARCHAR(100) NOT NULL DEFAULT '' COMMENT '项目负责人',
+  `project_group` VARCHAR(100) NOT NULL DEFAULT '' COMMENT '项目组',
+  `repository_url` VARCHAR(500) NOT NULL DEFAULT '' COMMENT '代码地址',
+  `jenkins_url` VARCHAR(500) NOT NULL DEFAULT '' COMMENT 'Jenkins 地址',
+  `is_deleted` TINYINT NOT NULL DEFAULT 0 COMMENT '是否删除：0否 1是',
+  `delete_user` BIGINT DEFAULT NULL COMMENT '删除人',
+  `delete_time` DATETIME DEFAULT NULL COMMENT '删除时间',
+  `create_user` BIGINT DEFAULT NULL COMMENT '创建人',
+  `create_time` DATETIME DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+  `update_user` BIGINT DEFAULT NULL COMMENT '更新人',
+  `update_time` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+  PRIMARY KEY (`id`),
+  KEY `idx_application_deleted_name` (`is_deleted`, `name`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='应用服务台账';
+
+CREATE TABLE IF NOT EXISTS `release_batch` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT COMMENT '发布批次主键',
+  `environment` VARCHAR(20) NOT NULL DEFAULT 'pre' COMMENT '发布环境：pre预发、prod生产',
+  `release_type` VARCHAR(20) NOT NULL COMMENT '发布类型：frontend前端、backend后端',
+  `branch` VARCHAR(200) NOT NULL DEFAULT 'origin/master' COMMENT '发布分支或版本标识',
+  `interval_seconds` INT NOT NULL DEFAULT 20 COMMENT '同批服务之间的执行间隔，单位秒',
+  `source_content` TEXT NOT NULL COMMENT '提交时输入的原始服务列表内容',
+  `status` VARCHAR(20) NOT NULL DEFAULT 'queued' COMMENT '批次状态：queued等待、running执行中、success成功、partial部分成功、failed失败',
+  `total_count` INT NOT NULL DEFAULT 0 COMMENT '批次服务总数',
+  `success_count` INT NOT NULL DEFAULT 0 COMMENT '成功服务数量',
+  `failure_count` INT NOT NULL DEFAULT 0 COMMENT '失败服务数量',
+  `triggered_by` BIGINT DEFAULT NULL COMMENT '发布人用户主键',
+  `triggered_name` VARCHAR(50) NOT NULL DEFAULT '' COMMENT '发布人用户名快照',
+  `started_at` DATETIME DEFAULT NULL COMMENT '批次开始执行时间',
+  `finished_at` DATETIME DEFAULT NULL COMMENT '批次结束执行时间',
+  `create_user` BIGINT DEFAULT NULL COMMENT '创建人',
+  `create_time` DATETIME DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+  `update_user` BIGINT DEFAULT NULL COMMENT '更新人',
+  `update_time` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+  PRIMARY KEY (`id`),
+  KEY `idx_release_batch_environment_status` (`environment`, `status`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='应用发布批次';
+
+CREATE TABLE IF NOT EXISTS `release_item` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT COMMENT '发布明细主键',
+  `release_batch_id` BIGINT NOT NULL COMMENT '所属发布批次主键，关联 release_batch.id',
+  `job_name` VARCHAR(200) NOT NULL COMMENT 'Jenkins Job 名称或 Kubernetes Deployment 名称',
+  `sequence` INT NOT NULL COMMENT '服务在当前批次中的执行顺序，从 1 开始',
+  `status` VARCHAR(20) NOT NULL DEFAULT 'queued' COMMENT '明细状态：queued等待、triggering处理中、triggered已触发、success完成、failed失败',
+  `http_status` INT DEFAULT NULL COMMENT '调用 Jenkins 接口返回的 HTTP 状态码',
+  `jenkins_queue_url` VARCHAR(1000) NOT NULL DEFAULT '' COMMENT 'Jenkins 队列任务链接',
+  `response_message` TEXT NOT NULL COMMENT '发布执行结果或错误信息',
+  `triggered_at` DATETIME DEFAULT NULL COMMENT '开始触发发布时间',
+  `finished_at` DATETIME DEFAULT NULL COMMENT '本服务处理完成时间',
+  `deploy_mode` VARCHAR(20) NOT NULL DEFAULT 'jenkins' COMMENT '发布方式：jenkins 或 k8s',
+  `namespace` VARCHAR(100) NOT NULL DEFAULT '' COMMENT 'Kubernetes 命名空间',
+  `container_name` VARCHAR(200) NOT NULL DEFAULT '' COMMENT '容器名称',
+  `previous_image` VARCHAR(1000) NOT NULL DEFAULT '' COMMENT '发布前镜像',
+  `target_image` VARCHAR(1000) NOT NULL DEFAULT '' COMMENT '目标镜像',
+  `rollout_status` VARCHAR(30) NOT NULL DEFAULT '' COMMENT 'Kubernetes 滚动发布状态，例如 rolling、success、failed',
+  `create_user` BIGINT DEFAULT NULL COMMENT '创建人',
+  `create_time` DATETIME DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+  `update_user` BIGINT DEFAULT NULL COMMENT '更新人',
+  `update_time` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+  PRIMARY KEY (`id`),
+  KEY `idx_release_item_batch` (`release_batch_id`),
+  KEY `idx_release_item_status` (`status`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='应用发布明细';
+
+CREATE TABLE IF NOT EXISTS `release_log` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT COMMENT '发布日志主键',
+  `release_batch_id` BIGINT NOT NULL COMMENT '所属发布批次主键，关联 release_batch.id',
+  `release_item_id` BIGINT DEFAULT NULL COMMENT '关联发布明细主键，批次级日志为空',
+  `level` VARCHAR(20) NOT NULL DEFAULT 'INFO' COMMENT '日志级别，例如 INFO、ERROR',
+  `message` TEXT NOT NULL COMMENT '执行日志内容',
+  `create_user` BIGINT DEFAULT NULL COMMENT '创建人',
+  `create_time` DATETIME DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+  `update_user` BIGINT DEFAULT NULL COMMENT '更新人',
+  `update_time` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+  PRIMARY KEY (`id`),
+  KEY `idx_release_log_batch` (`release_batch_id`),
+  KEY `idx_release_log_item` (`release_item_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='应用发布执行日志';
+
+CREATE TABLE IF NOT EXISTS `scheduled_task` (
+  `id` INT NOT NULL AUTO_INCREMENT COMMENT '任务主键',
+  `name` VARCHAR(100) NOT NULL COMMENT '任务名称',
+  `type` VARCHAR(20) NOT NULL COMMENT '脚本类型：shell 或 python',
+  `cron` VARCHAR(100) NOT NULL DEFAULT '' COMMENT 'Cron 表达式，留空表示仅手动执行',
+  `command` VARCHAR(255) NOT NULL DEFAULT '' COMMENT '执行命令模板，必须包含 ${script_path}',
+  `content` MEDIUMTEXT COMMENT '在线编辑的脚本正文，按 UTF-8 临时文件执行',
+  `description` VARCHAR(500) NOT NULL DEFAULT '' COMMENT '任务说明',
+  `enabled` TINYINT NOT NULL DEFAULT 1 COMMENT '是否启用：1是 0否',
+  `status` VARCHAR(20) NOT NULL DEFAULT 'idle' COMMENT '最近执行状态：idle、running、success、failed、timeout',
+  `create_user` BIGINT DEFAULT NULL COMMENT '创建人',
+  `create_time` DATETIME DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+  `update_user` BIGINT DEFAULT NULL COMMENT '更新人',
+  `update_time` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+  PRIMARY KEY (`id`),
+  KEY `idx_scheduled_task_enabled` (`enabled`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='任务计划表';
+
+CREATE TABLE IF NOT EXISTS `scheduled_task_log` (
+  `id` INT NOT NULL AUTO_INCREMENT COMMENT '任务执行日志主键',
+  `task_id` INT NOT NULL COMMENT '所属任务主键，关联 scheduled_task.id',
+  `status` VARCHAR(20) NOT NULL COMMENT '执行结果：success、failed、timeout',
+  `start_time` DATETIME DEFAULT NULL COMMENT '任务开始执行时间',
+  `end_time` DATETIME DEFAULT NULL COMMENT '任务结束执行时间',
+  `duration` DOUBLE NOT NULL DEFAULT 0 COMMENT '执行耗时，单位秒',
+  `output` TEXT COMMENT '标准输出内容',
+  `error_msg` TEXT COMMENT '错误输出或异常信息',
+  `trigger_type` VARCHAR(20) NOT NULL DEFAULT 'scheduled' COMMENT '触发方式：scheduled定时、manual手动',
+  `triggered_by` INT DEFAULT NULL COMMENT '手动触发人用户主键；定时任务为空',
+  `script_sha256` VARCHAR(64) NOT NULL DEFAULT '' COMMENT '脚本内容 SHA-256',
+  `create_user` BIGINT DEFAULT NULL COMMENT '创建人',
+  `create_time` DATETIME DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+  `update_user` BIGINT DEFAULT NULL COMMENT '更新人',
+  `update_time` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+  PRIMARY KEY (`id`),
+  KEY `idx_task_log_task` (`task_id`),
+  KEY `idx_task_log_status` (`status`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='任务执行日志';
+
+CREATE TABLE IF NOT EXISTS `operation_log` (
+  `id` INT NOT NULL AUTO_INCREMENT COMMENT '操作日志主键',
+  `user_id` INT DEFAULT NULL COMMENT '操作人用户主键，匿名请求为空',
+  `username` VARCHAR(50) NOT NULL DEFAULT '' COMMENT '操作人用户名快照',
+  `module` VARCHAR(50) NOT NULL COMMENT '所属功能模块',
+  `action` VARCHAR(100) NOT NULL COMMENT '操作名称或接口动作',
+  `method` VARCHAR(10) NOT NULL COMMENT 'HTTP 请求方法',
+  `path` VARCHAR(255) NOT NULL COMMENT '请求接口路径',
+  `client_ip` VARCHAR(64) NOT NULL DEFAULT '' COMMENT '客户端 IP 地址',
+  `status_code` INT NOT NULL COMMENT 'HTTP 响应状态码',
+  `detail` TEXT COMMENT '附加操作详情',
+  `create_user` BIGINT DEFAULT NULL COMMENT '创建人',
+  `create_time` DATETIME DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+  `update_user` BIGINT DEFAULT NULL COMMENT '更新人',
+  `update_time` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+  PRIMARY KEY (`id`),
+  KEY `idx_operation_log_user` (`user_id`),
+  KEY `idx_operation_log_module` (`module`),
+  KEY `idx_operation_log_time` (`create_time`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='不可修改的操作审计日志';
+
+CREATE TABLE IF NOT EXISTS `cloud_server` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT COMMENT '云服务器主键',
+  `provider` VARCHAR(30) NOT NULL DEFAULT 'huawei' COMMENT '云厂商',
+  `instance_id` VARCHAR(100) NOT NULL COMMENT '云主机实例 ID',
+  `name` VARCHAR(150) NOT NULL DEFAULT '' COMMENT '云主机名称',
+  `region` VARCHAR(80) NOT NULL DEFAULT '' COMMENT '云服务区域',
+  `project_id` VARCHAR(100) NOT NULL DEFAULT '' COMMENT '云厂商项目 ID',
+  `status` VARCHAR(30) NOT NULL DEFAULT '' COMMENT '云主机运行状态',
+  `flavor` VARCHAR(120) NOT NULL DEFAULT '' COMMENT '实例规格名称',
+  `private_ip` VARCHAR(100) NOT NULL DEFAULT '' COMMENT '私网 IP，多个地址以逗号分隔',
+  `public_ip` VARCHAR(100) NOT NULL DEFAULT '' COMMENT '公网 IP，多个地址以逗号分隔',
+  `vcpu` INT NOT NULL DEFAULT 0 COMMENT 'vCPU 核数',
+  `memory_gb` DOUBLE NOT NULL DEFAULT 0 COMMENT '内存容量，单位 GB',
+  `os_type` VARCHAR(120) NOT NULL DEFAULT '' COMMENT '操作系统名称或类型',
+  `source_data` TEXT COMMENT '云厂商接口原始响应 JSON',
+  `last_sync_time` DATETIME DEFAULT NULL COMMENT '本记录最后同步更新时间',
+  `last_seen_at` DATETIME DEFAULT NULL COMMENT '最近一次完整同步发现时间',
+  `sync_batch_id` VARCHAR(36) NOT NULL DEFAULT '' COMMENT '最近同步批次',
+  `is_active` TINYINT NOT NULL DEFAULT 1 COMMENT '是否在当前同步范围：1是 0否',
+  `create_user` BIGINT DEFAULT NULL COMMENT '创建人',
+  `create_time` DATETIME DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+  `update_user` BIGINT DEFAULT NULL COMMENT '更新人',
+  `update_time` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_cloud_server_provider_instance` (`provider`, `instance_id`),
+  KEY `idx_cloud_server_active` (`is_active`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='云服务器清单';
+
+CREATE TABLE IF NOT EXISTS `cloud_server_metric` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT COMMENT '监控聚合记录主键',
+  `server_id` BIGINT NOT NULL COMMENT '云服务器主键，关联 cloud_server.id',
+  `sample_time` DATETIME NOT NULL COMMENT '本次监控数据采集完成时间',
+  `cpu_usage_avg` DOUBLE NOT NULL DEFAULT 0 COMMENT '统计窗口内 CPU 平均利用率，百分比',
+  `memory_usage_avg` DOUBLE NOT NULL DEFAULT 0 COMMENT '统计窗口内内存平均利用率，百分比',
+  `cpu_sample_count` INT NOT NULL DEFAULT 0 COMMENT 'CPU有效样本数',
+  `memory_sample_count` INT NOT NULL DEFAULT 0 COMMENT '内存有效样本数',
+  `data_status` VARCHAR(20) NOT NULL DEFAULT 'incomplete' COMMENT '监控数据状态：complete完整、incomplete不完整',
+  `create_user` BIGINT DEFAULT NULL COMMENT '创建人',
+  `create_time` DATETIME DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+  `update_user` BIGINT DEFAULT NULL COMMENT '更新人',
+  `update_time` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_cloud_server_metric_server` (`server_id`),
+  KEY `idx_cloud_metric_sample_time` (`sample_time`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='云服务器监控指标';
+
+CREATE TABLE IF NOT EXISTS `idle_server_discovery` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT COMMENT '闲置主机发现记录主键',
+  `server_id` BIGINT NOT NULL COMMENT '云服务器主键，关联 cloud_server.id',
+  `cpu_usage_avg` DOUBLE NOT NULL DEFAULT 0 COMMENT '最近 30 天 CPU 平均利用率，百分比',
+  `memory_usage_avg` DOUBLE NOT NULL DEFAULT 0 COMMENT '最近 30 天内存平均利用率，百分比',
+  `status` VARCHAR(20) NOT NULL DEFAULT 'pending' COMMENT '处理状态：pending待确认、confirmed已确认闲置、resolved已恢复、incomplete数据不完整',
+  `detected_time` DATETIME NOT NULL COMMENT '监控数据采集完成时间',
+  `handled_user` BIGINT DEFAULT NULL COMMENT '确认或处理人用户主键',
+  `handled_time` DATETIME DEFAULT NULL COMMENT '确认或处理时间',
+  `confirm_expire_time` DATETIME DEFAULT NULL COMMENT '确认有效期截止时间',
+  `trigger_criteria` VARCHAR(20) NOT NULL DEFAULT '' COMMENT 'cpu/memory/cpu,memory',
+  `remark` VARCHAR(500) NOT NULL DEFAULT '' COMMENT '确认或处置备注',
+  `create_user` BIGINT DEFAULT NULL COMMENT '创建人',
+  `create_time` DATETIME DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+  `update_user` BIGINT DEFAULT NULL COMMENT '更新人',
+  `update_time` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_idle_server_discovery_server` (`server_id`),
+  KEY `idx_idle_server_status` (`status`),
+  KEY `idx_idle_server_server` (`server_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='闲置主机发现记录';

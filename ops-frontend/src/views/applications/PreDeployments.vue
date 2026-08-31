@@ -1,0 +1,54 @@
+<template>
+  <div class="page-shell">
+    <div class="page-heading"><div><h2>预发环境发布</h2><p>按顺序触发 Jenkins Job，并保留每次发布的执行记录</p></div><el-button icon="el-icon-refresh" @click="load">刷新记录</el-button></div>
+    <section class="release-form">
+      <div class="form-section-title">发起发布</div>
+      <el-form label-position="top" :model="form">
+        <div class="release-options">
+          <el-form-item label="发布类型"><el-radio-group v-model="form.release_type" size="small" @change="changeReleaseType"><el-radio-button label="frontend">前端发布</el-radio-button><el-radio-button label="backend">后端发布</el-radio-button></el-radio-group></el-form-item>
+          <el-form-item label="发布分支"><el-input v-model.trim="form.branch" /></el-form-item>
+          <el-form-item label="触发间隔（秒）"><el-input-number v-model="form.interval_seconds" :min="0" :max="600" controls-position="right" /></el-form-item>
+        </div>
+        <el-form-item><template slot="label">应用服务 <el-button type="text" class="help-button" icon="el-icon-question" @click="helpVisible = true" /></template><el-input v-model="form.jobs_content" type="textarea" :rows="11" resize="vertical" placeholder="一行一个 Jenkins Job，可直接粘贴；空行和以 # 开头的注释行会自动忽略" /><div class="input-hint">已识别 {{ parsedJobs.length }} 个服务{{ duplicateCount ? `，已自动忽略 ${duplicateCount} 个重复项` : '' }}</div></el-form-item>
+        <div class="release-actions"><el-button type="primary" icon="el-icon-s-promotion" :loading="submitting" :disabled="!parsedJobs.length" @click="submit">发布到预发环境</el-button></div>
+      </el-form>
+    </section>
+    <section class="history-section">
+      <div class="section-heading"><h3>发布记录</h3><span>记录 Jenkins 触发结果，运行中的批次每 5 秒自动刷新</span></div>
+      <el-table v-loading="loading" :data="items" class="data-table" empty-text="暂无发布记录">
+        <el-table-column prop="id" label="批次" width="90" /><el-table-column label="类型" width="110"><template slot-scope="{ row }"><el-tag size="mini" :type="row.release_type === 'frontend' ? 'primary' : 'success'">{{ typeLabel(row.release_type) }}</el-tag></template></el-table-column><el-table-column prop="branch" label="分支" min-width="160" show-overflow-tooltip /><el-table-column label="服务" width="150"><template slot-scope="{ row }">{{ row.total_count }} 个 / 成功 {{ row.success_count }} / 失败 {{ row.failure_count }}</template></el-table-column><el-table-column label="状态" width="110"><template slot-scope="{ row }"><el-tag size="mini" :type="statusType(row.status)">{{ statusLabel(row.status) }}</el-tag></template></el-table-column><el-table-column prop="triggered_name" label="发布人" width="110" /><el-table-column prop="create_time" label="创建时间" width="175" /><el-table-column label="详情" width="90" fixed="right"><template slot-scope="{ row }"><el-button type="text" @click="showDetail(row)">日志</el-button></template></el-table-column>
+      </el-table>
+      <pagination v-show="total" :total="total" :page.sync="query.page" :limit.sync="query.limit" @pagination="load" />
+    </section>
+    <el-dialog title="应用服务输入说明" :visible.sync="helpVisible" width="560px" append-to-body><div class="help-content"><p>一行填写一个 Jenkins Job 名称。支持直接从现有 `be_app.txt` 或 `fe_app.txt` 粘贴。</p><p>空行和以 `#` 开头的注释行会忽略；重复 Job 只会触发一次。</p><p>前端默认间隔 60 秒，后端默认间隔 20 秒；可按发布节奏调整。`mall-back` 后端发布会自动附带 `env=PRE` 参数。</p><p>页面显示 Jenkins 接口触发结果；点击发布记录中的“日志”可查看每个 Job 的 HTTP 状态与 Jenkins 队列地址。</p></div><div slot="footer"><el-button type="primary" @click="helpVisible = false">知道了</el-button></div></el-dialog>
+    <el-dialog :title="`发布批次 #${detail.id || ''}`" :visible.sync="detailVisible" width="980px" append-to-body><div class="detail-summary">{{ typeLabel(detail.release_type) }} · {{ detail.branch }} · 间隔 {{ detail.interval_seconds }} 秒</div><el-table :data="detail.items || []" max-height="310" class="data-table compact-table"><el-table-column prop="sequence" label="#" width="60" /><el-table-column prop="job_name" label="Jenkins Job" min-width="220" show-overflow-tooltip /><el-table-column label="状态" width="100"><template slot-scope="{ row }"><el-tag size="mini" :type="itemStatusType(row.status)">{{ itemStatusLabel(row.status) }}</el-tag></template></el-table-column><el-table-column prop="http_status" label="HTTP" width="80" /><el-table-column label="队列地址" min-width="180" show-overflow-tooltip><template slot-scope="{ row }"><a v-if="row.jenkins_queue_url" :href="row.jenkins_queue_url" target="_blank" rel="noopener">打开 Jenkins</a><span v-else>-</span></template></el-table-column><el-table-column prop="response_message" label="结果" min-width="210" show-overflow-tooltip /></el-table><div class="log-heading">执行日志</div><pre class="release-log-output">{{ formattedLogs }}</pre><div slot="footer"><el-button @click="detailVisible = false">关闭</el-button></div></el-dialog>
+  </div>
+</template>
+
+<script>
+import Pagination from '@/components/Pagination'
+import { createPreRelease, getPreRelease, getPreReleaseDefaults, getPreReleases } from '@/api/release'
+export default {
+  components: { Pagination },
+  data() { return { loading: false, submitting: false, helpVisible: false, detailVisible: false, items: [], total: 0, refreshTimer: null, defaults: { frontend_interval_seconds: 60, backend_interval_seconds: 20 }, query: { page: 1, limit: 20 }, form: { release_type: 'frontend', branch: 'origin/master', interval_seconds: 60, jobs_content: '' }, detail: {}} },
+  computed: {
+    parsedJobs() { return [...new Set(this.form.jobs_content.split(/\r?\n/).map(item => item.trim()).filter(item => item && !item.startsWith('#')))] },
+    duplicateCount() { const raw = this.form.jobs_content.split(/\r?\n/).map(item => item.trim()).filter(item => item && !item.startsWith('#')); return raw.length - this.parsedJobs.length },
+    formattedLogs() { return (this.detail.logs || []).map(log => `[${log.create_time}] [${log.level}] ${log.message}`).join('\n') || '暂无执行日志' }
+  },
+  created() { this.loadDefaults(); this.load() }, beforeDestroy() { clearTimeout(this.refreshTimer) },
+  methods: {
+    loadDefaults() { getPreReleaseDefaults().then(res => { this.defaults = res.data; this.form.branch = res.data.branch; this.changeReleaseType(this.form.release_type) }) },
+    load() { this.loading = true; getPreReleases({ page: this.query.page, page_size: this.query.limit }).then(res => { this.items = res.data.items || []; this.total = res.data.total || 0; this.scheduleRefresh() }).finally(() => { this.loading = false }) },
+    scheduleRefresh() { clearTimeout(this.refreshTimer); if (this.items.some(item => ['queued', 'running'].includes(item.status))) this.refreshTimer = setTimeout(this.load, 5000) },
+    changeReleaseType(type) { this.form.interval_seconds = type === 'frontend' ? this.defaults.frontend_interval_seconds : this.defaults.backend_interval_seconds },
+    submit() { if (!this.form.branch || !this.parsedJobs.length) return this.$message.warning('请填写分支并输入至少一个 Job'); this.$confirm(`确认按顺序触发 ${this.parsedJobs.length} 个 ${this.typeLabel(this.form.release_type)} Job？`, '确认发布', { type: 'warning' }).then(() => { this.submitting = true; return createPreRelease(this.form) }).then(() => { this.$message.success('发布批次已创建'); this.form.jobs_content = ''; this.load() }).catch(() => {}).finally(() => { this.submitting = false }) },
+    showDetail(row) { getPreRelease(row.id).then(res => { this.detail = res.data || {}; this.detailVisible = true }) },
+    typeLabel(value) { return value === 'frontend' ? '前端' : '后端' }, statusLabel(value) { return ({ queued: '等待执行', running: '执行中', success: '触发完成', partial: '部分失败', failed: '触发失败' })[value] || value }, statusType(value) { return ({ queued: 'info', running: 'warning', success: 'success', partial: 'warning', failed: 'danger' })[value] || 'info' }, itemStatusLabel(value) { return ({ queued: '等待', triggering: '触发中', triggered: '已触发', failed: '失败' })[value] || value }, itemStatusType(value) { return ({ queued: 'info', triggering: 'warning', triggered: 'success', failed: 'danger' })[value] || 'info' }
+  }
+}
+</script>
+
+<style scoped>
+.release-form, .history-section { border-top: 1px solid #e7edf5; margin-top: 20px; padding-top: 20px; }.form-section-title, .section-heading h3 { color: #253858; font-size: 16px; font-weight: 600; margin: 0; }.release-options { display: grid; gap: 20px; grid-template-columns: minmax(260px, 1.35fr) minmax(220px, 1fr) minmax(170px, .55fr); max-width: 920px; }.release-options ::v-deep .el-form-item { margin-bottom: 18px; }.release-options ::v-deep .el-input-number { width: 100%; }.help-button { margin-left: 3px; padding: 0; }.input-hint, .section-heading span { color: #8492a6; font-size: 13px; line-height: 20px; }.input-hint { margin-top: 7px; }.release-actions { margin-top: 4px; }.section-heading { align-items: baseline; display: flex; gap: 12px; margin-bottom: 14px; }.help-content { color: #52627a; line-height: 1.75; }.help-content p { margin: 0 0 10px; }.detail-summary { color: #66758c; margin-bottom: 14px; }.log-heading { color: #253858; font-weight: 600; margin: 18px 0 8px; }.release-log-output { background: #1f2d35; color: #d8e2ea; font: 13px/1.7 Consolas, Monaco, monospace; margin: 0; max-height: 270px; overflow: auto; padding: 14px; white-space: pre-wrap; word-break: break-word; }@media (max-width: 900px) { .release-options { gap: 0; grid-template-columns: 1fr; }.section-heading { align-items: flex-start; flex-direction: column; gap: 4px; } }
+</style>

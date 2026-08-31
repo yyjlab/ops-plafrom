@@ -1,0 +1,267 @@
+from datetime import date, datetime, time, timedelta
+
+from fastapi import APIRouter, Depends, Query
+from sqlalchemy import case, func
+from sqlalchemy.orm import Session
+
+from app.core.config import settings
+from app.core.deps import get_current_user, get_db, require_system_admin
+from app.models.application import Application, ReleaseBatch, ReleaseItem, ReleaseLog
+from app.schemas.application import ApplicationServiceCreate, ApplicationServiceUpdate, PreReleaseCreate
+from app.schemas.common import ApiResponse
+from app.services.release_service import default_interval, parse_jobs, start_pre_release, start_prod_release, validate_pre_jenkins_settings, validate_prod_release_settings
+from app.services.release_status_service import ReleaseStatusService
+
+router = APIRouter(prefix="/api/v1", tags=["应用运维"])
+
+
+def _service_dict(item: Application) -> dict:
+    return {"id": item.id, "service_name": item.name, "project_name": item.project_name or "", "project_owner": item.project_owner or "", "project_group": item.project_group or "", "repository_url": item.repository_url or "", "jenkins_url": item.jenkins_url or "", "remark": item.description or "", "create_time": item.create_time, "update_time": item.update_time}
+
+
+def _apply_service_data(item: Application, data: ApplicationServiceCreate | ApplicationServiceUpdate) -> None:
+    item.name, item.project_name, item.project_owner, item.project_group = data.service_name.strip(), data.project_name.strip(), data.project_owner.strip(), data.project_group.strip()
+    item.repository_url, item.jenkins_url, item.description = data.repository_url, data.jenkins_url, data.remark.strip()
+
+
+def _item_dict(item: ReleaseItem) -> dict:
+    return {"id": item.id, "job_name": item.job_name, "sequence": item.sequence, "status": item.status, "http_status": item.http_status, "jenkins_queue_url": item.jenkins_queue_url, "response_message": item.response_message, "triggered_at": item.triggered_at, "finished_at": item.finished_at, "deploy_mode": item.deploy_mode, "namespace": item.namespace, "container_name": item.container_name, "previous_image": item.previous_image, "target_image": item.target_image, "rollout_status": item.rollout_status}
+
+
+def _release_result(status: str) -> tuple[str, str]:
+    labels = {
+        "queued": ("等待执行", "info"),
+        "triggering": ("处理中", "warning"),
+        "triggered": ("已触发", "success"),
+        "success": ("发布完成", "success"),
+        "failed": ("失败", "danger"),
+    }
+    return labels.get(status, (status or "未知", "info"))
+
+
+def _batch_dict(batch: ReleaseBatch, include_items: bool = False, db: Session | None = None) -> dict:
+    data = {"id": batch.id, "environment": batch.environment, "release_type": batch.release_type, "branch": batch.branch, "interval_seconds": batch.interval_seconds, "status": batch.status, "total_count": batch.total_count, "success_count": batch.success_count, "failure_count": batch.failure_count, "triggered_name": batch.triggered_name, "started_at": batch.started_at, "finished_at": batch.finished_at, "create_time": batch.create_time}
+    if include_items and db:
+        data["source_content"] = batch.source_content
+        data["items"] = [_item_dict(item) for item in db.query(ReleaseItem).filter(ReleaseItem.release_batch_id == batch.id).order_by(ReleaseItem.sequence.asc()).all()]
+        data["logs"] = [{"id": log.id, "level": log.level, "message": log.message, "create_time": log.create_time} for log in db.query(ReleaseLog).filter(ReleaseLog.release_batch_id == batch.id).order_by(ReleaseLog.id.asc()).all()]
+    return data
+
+
+@router.get("/application-services")
+def list_application_services(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=200),
+    keyword: str = Query(""),
+    project_group: str = Query(""),
+    db: Session = Depends(get_db),
+    _=Depends(get_current_user),
+):
+    query = db.query(Application).filter(Application.is_deleted == 0)
+    if keyword:
+        query = query.filter(Application.name.contains(keyword) | Application.project_name.contains(keyword) | Application.project_owner.contains(keyword) | Application.project_group.contains(keyword))
+    if project_group:
+        query = query.filter(Application.project_group == project_group)
+    total = query.count()
+    items = query.order_by(Application.name.asc()).offset((page - 1) * page_size).limit(page_size).all()
+    return ApiResponse.ok(data={"total": total, "items": [_service_dict(item) for item in items]})
+
+
+@router.get("/application-service-groups")
+def list_application_service_groups(db: Session = Depends(get_db), _=Depends(get_current_user)):
+    rows = (
+        db.query(Application.project_group)
+        .filter(Application.is_deleted == 0, Application.project_group != "")
+        .distinct()
+        .order_by(Application.project_group.asc())
+        .all()
+    )
+    return ApiResponse.ok(data=[row[0] for row in rows])
+
+
+@router.post("/application-services")
+def create_application_service(data: ApplicationServiceCreate, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+    service_name = data.service_name.strip()
+    if db.query(Application).filter(Application.name == service_name, Application.is_deleted == 0).first():
+        return ApiResponse.error("服务名称已存在")
+    item = Application(create_user=current_user.id, update_user=current_user.id)
+    _apply_service_data(item, data)
+    db.add(item)
+    db.commit()
+    db.refresh(item)
+    return ApiResponse.ok(data=_service_dict(item), msg="应用服务已创建")
+
+
+@router.put("/application-services/{application_id}")
+def update_application_service(application_id: int, data: ApplicationServiceUpdate, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+    item = db.query(Application).filter(Application.id == application_id, Application.is_deleted == 0).first()
+    if not item:
+        return ApiResponse.error("应用服务不存在")
+    service_name = data.service_name.strip()
+    if db.query(Application).filter(Application.id != application_id, Application.name == service_name, Application.is_deleted == 0).first():
+        return ApiResponse.error("服务名称已存在")
+    _apply_service_data(item, data)
+    item.update_user = current_user.id
+    db.commit()
+    return ApiResponse.ok(data=_service_dict(item), msg="应用服务已更新")
+
+
+@router.delete("/application-services/{application_id}")
+def delete_application_service(application_id: int, db: Session = Depends(get_db), current_user=Depends(require_system_admin)):
+    item = db.query(Application).filter(Application.id == application_id, Application.is_deleted == 0).first()
+    if not item:
+        return ApiResponse.error("应用服务不存在")
+    item.is_deleted, item.delete_user, item.delete_time, item.update_user = 1, current_user.id, datetime.now(), current_user.id
+    db.commit()
+    return ApiResponse.ok(msg="应用服务已删除")
+
+
+@router.get("/pre-releases")
+def list_pre_releases(page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100), db: Session = Depends(get_db), _=Depends(require_system_admin)):
+    query = db.query(ReleaseBatch).filter(ReleaseBatch.environment == "pre")
+    total = query.count()
+    batches = query.order_by(ReleaseBatch.id.desc()).offset((page - 1) * page_size).limit(page_size).all()
+    return ApiResponse.ok(data={"total": total, "items": [_batch_dict(batch) for batch in batches]})
+
+
+@router.get("/pre-releases/defaults")
+def pre_release_defaults(_=Depends(require_system_admin)):
+    return ApiResponse.ok(data={"branch": "origin/master", "frontend_interval_seconds": default_interval("frontend"), "backend_interval_seconds": default_interval("backend")})
+
+
+@router.get("/pre-releases/{batch_id}")
+def get_pre_release(batch_id: int, db: Session = Depends(get_db), _=Depends(require_system_admin)):
+    batch = db.query(ReleaseBatch).filter(ReleaseBatch.id == batch_id, ReleaseBatch.environment == "pre").first()
+    if not batch:
+        return ApiResponse.error("发布批次不存在")
+    return ApiResponse.ok(data=_batch_dict(batch, include_items=True, db=db))
+
+
+@router.post("/pre-releases")
+def create_pre_release(data: PreReleaseCreate, db: Session = Depends(get_db), current_user=Depends(require_system_admin)):
+    try:
+        validate_pre_jenkins_settings()
+        jobs = parse_jobs(data.jobs_content)
+    except ValueError as exc:
+        return ApiResponse.error(str(exc))
+    batch = ReleaseBatch(environment="pre", release_type=data.release_type, branch=data.branch.strip(), interval_seconds=data.interval_seconds, source_content=data.jobs_content, total_count=len(jobs), triggered_by=current_user.id, triggered_name=current_user.username, create_user=current_user.id, update_user=current_user.id)
+    db.add(batch)
+    db.flush()
+    for sequence, job_name in enumerate(jobs, start=1):
+        db.add(ReleaseItem(release_batch_id=batch.id, job_name=job_name, sequence=sequence, create_user=current_user.id, update_user=current_user.id))
+    db.commit()
+    db.refresh(batch)
+    start_pre_release(batch.id)
+    return ApiResponse.ok(data=_batch_dict(batch), msg=f"已创建发布批次，共 {len(jobs)} 个 Job")
+
+
+@router.get("/release-dashboard")
+def release_dashboard(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=200),
+    start_date: date | None = None,
+    end_date: date | None = None,
+    environment: str = Query("", pattern="^(|pre|prod)$"),
+    release_type: str = Query("", pattern="^(|frontend|backend)$"),
+    keyword: str = Query(""),
+    db: Session = Depends(get_db),
+    _=Depends(get_current_user),
+):
+    published_time = func.coalesce(ReleaseItem.finished_at, ReleaseItem.triggered_at, ReleaseBatch.create_time)
+    query = db.query(ReleaseItem, ReleaseBatch).join(ReleaseBatch, ReleaseBatch.id == ReleaseItem.release_batch_id)
+    if start_date:
+        query = query.filter(published_time >= datetime.combine(start_date, time.min))
+    if end_date:
+        query = query.filter(published_time < datetime.combine(end_date + timedelta(days=1), time.min))
+    if environment:
+        query = query.filter(ReleaseBatch.environment == environment)
+    if release_type:
+        query = query.filter(ReleaseBatch.release_type == release_type)
+    if keyword:
+        query = query.filter(ReleaseItem.job_name.contains(keyword))
+    total = query.count()
+    summary = query.with_entities(
+        func.sum(case((ReleaseItem.status.in_(["triggered", "success"]), 1), else_=0)),
+        func.sum(case((ReleaseItem.status == "failed", 1), else_=0)),
+        func.sum(case((ReleaseItem.status.in_(["queued", "triggering"]), 1), else_=0)),
+    ).one()
+    records = query.order_by(published_time.desc(), ReleaseItem.id.desc()).offset((page - 1) * page_size).limit(page_size).all()
+    return ApiResponse.ok(data={
+        "total": total,
+        "summary": {"completed": int(summary[0] or 0), "failed": int(summary[1] or 0), "processing": int(summary[2] or 0)},
+        "items": [
+            {
+                "id": item.id,
+                "batch_id": batch.id,
+                "service_name": item.job_name,
+                "environment": batch.environment,
+                "release_type": batch.release_type,
+                "published_time": item.finished_at or item.triggered_at or batch.create_time,
+                "status": item.status,
+                "result_label": _release_result(item.status)[0],
+                "result_type": _release_result(item.status)[1],
+                "publisher": batch.triggered_name,
+            }
+            for item, batch in records
+        ],
+    })
+
+
+@router.get("/backend-service-status")
+def backend_service_status(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=50),
+    start_date: date | None = None,
+    end_date: date | None = None,
+    environment: str = Query("pre", pattern="^(|pre|prod)$"),
+    keyword: str = Query(""),
+    _=Depends(require_system_admin),
+):
+    return ApiResponse.ok(data=ReleaseStatusService().list_backend_status(
+        page=page,
+        page_size=page_size,
+        start_date=start_date,
+        end_date=end_date,
+        environment=environment,
+        keyword=keyword,
+    ))
+
+
+@router.get("/prod-releases")
+def list_prod_releases(page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100), db: Session = Depends(get_db), _=Depends(require_system_admin)):
+    query = db.query(ReleaseBatch).filter(ReleaseBatch.environment == "prod")
+    total = query.count()
+    batches = query.order_by(ReleaseBatch.id.desc()).offset((page - 1) * page_size).limit(page_size).all()
+    return ApiResponse.ok(data={"total": total, "items": [_batch_dict(batch) for batch in batches]})
+
+
+@router.get("/prod-releases/defaults")
+def prod_release_defaults(_=Depends(require_system_admin)):
+    return ApiResponse.ok(data={"branch": "origin/master", "frontend_interval_seconds": settings.jenkins_prod_frontend_interval_seconds, "backend_interval_seconds": settings.jenkins_prod_backend_interval_seconds, "namespace": settings.k8s_prod_namespace})
+
+
+@router.get("/prod-releases/{batch_id}")
+def get_prod_release(batch_id: int, db: Session = Depends(get_db), _=Depends(require_system_admin)):
+    batch = db.query(ReleaseBatch).filter(ReleaseBatch.id == batch_id, ReleaseBatch.environment == "prod").first()
+    if not batch:
+        return ApiResponse.error("发布批次不存在")
+    return ApiResponse.ok(data=_batch_dict(batch, include_items=True, db=db))
+
+
+@router.post("/prod-releases")
+def create_prod_release(data: PreReleaseCreate, db: Session = Depends(get_db), current_user=Depends(require_system_admin)):
+    try:
+        jobs = parse_jobs(data.jobs_content)
+        validate_prod_release_settings(data.release_type, jobs)
+    except ValueError as exc:
+        return ApiResponse.error(str(exc))
+    batch = ReleaseBatch(environment="prod", release_type=data.release_type, branch=data.branch.strip(), interval_seconds=data.interval_seconds, source_content=data.jobs_content, total_count=len(jobs), triggered_by=current_user.id, triggered_name=current_user.username, create_user=current_user.id, update_user=current_user.id)
+    db.add(batch)
+    db.flush()
+    for sequence, job_name in enumerate(jobs, start=1):
+        mode = "jenkins" if data.release_type == "frontend" or job_name == "mall-back" else "k8s"
+        db.add(ReleaseItem(release_batch_id=batch.id, job_name=job_name, sequence=sequence, deploy_mode=mode, create_user=current_user.id, update_user=current_user.id))
+    db.commit()
+    db.refresh(batch)
+    start_prod_release(batch.id)
+    return ApiResponse.ok(data=_batch_dict(batch), msg=f"已创建生产发布批次，共 {len(jobs)} 个服务")

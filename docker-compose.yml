@@ -1,0 +1,36 @@
+services:
+  backend:
+    build:
+      context: ./ops-backend
+    image: ops-platform-backend:latest
+    env_file:
+      - ./ops-backend/.env.prod
+    environment:
+      APP_ENV: prod
+    expose:
+      - "9091"
+    volumes:
+      - ${KUBECONFIG_DIR:-./kubeconfig}:/etc/kubeconfig:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9091/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./ops-frontend
+    image: ops-platform-frontend:latest
+    ports:
+      - "${OPS_HTTP_PORT:-80}:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1/ || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
