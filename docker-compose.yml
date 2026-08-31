@@ -1,10 +1,10 @@
 services:
   backend:
-    container_name: ops-platform-backend
+    container_name: ops-backend
     build:
       context: .
       dockerfile: ops-backend/Dockerfile
-    image: ops-platform-backend:latest
+    image: swr.cn-south-1.myhuaweicloud.com/recovery-pro/ops-backend:latest
     env_file:
       - ./.env.prod
     environment:
@@ -22,13 +22,13 @@ services:
     restart: unless-stopped
 
   frontend:
-    container_name: ops-platform-frontend
+    container_name: ops-frontend
     build:
       context: .
       dockerfile: ops-frontend/Dockerfile
-    image: ops-platform-frontend:latest
+    image: swr.cn-south-1.myhuaweicloud.com/recovery-pro/ops-frontend:latest
     ports:
-      - "${OPS_HTTP_PORT:-80}:80"
+      - "9090:80"
     depends_on:
       backend:
         condition: service_healthy
