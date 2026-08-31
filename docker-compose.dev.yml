@@ -1,7 +1,8 @@
 services:
   backend:
     build:
-      context: ./ops-backend
+      context: .
+      dockerfile: ops-backend/Dockerfile
     env_file:
       - ./ops-backend/.env.dev
     volumes:

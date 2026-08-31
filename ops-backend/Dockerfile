@@ -6,10 +6,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-COPY requirements.txt .
+COPY ops-backend/requirements.txt .
 RUN pip install -r requirements.txt
 
-COPY . .
+COPY ops-backend/ .
 
 EXPOSE 9091
 

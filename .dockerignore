@@ -1,0 +1,28 @@
+.git
+.gitignore
+
+# Backend local and secret environment files must not enter image builds.
+ops-backend/.env.*
+!ops-backend/.env.*.example
+ops-backend/__pycache__/
+ops-backend/**/*.py[cod]
+ops-backend/.pytest_cache/
+ops-backend/.mypy_cache/
+ops-backend/.venv/
+ops-backend/venv/
+ops-backend/.vscode/
+ops-backend/.idea/
+ops-backend/config/
+ops-backend/docs/
+ops-backend/test.py
+ops-backend/test.txt
+
+# Frontend dependencies and build artifacts are recreated inside the image.
+ops-frontend/node_modules/
+ops-frontend/dist/
+ops-frontend/coverage/
+ops-frontend/.vscode/
+ops-frontend/.idea/
+ops-frontend/npm-debug.log*
+ops-frontend/yarn-debug.log*
+ops-frontend/yarn-error.log*
