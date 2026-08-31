@@ -1,4 +1,4 @@
-from sqlalchemy import BigInteger, Column, ForeignKey, Integer, String, DateTime, Table
+from sqlalchemy import BigInteger, Column, ForeignKey, Integer, String, DateTime, Table, text
 from sqlalchemy.orm import relationship
 
 from app.db.session import Base
@@ -11,9 +11,9 @@ user_role = Table(
     Column("user_id", Integer, ForeignKey("user.id", ondelete="CASCADE"), primary_key=True),
     Column("role_id", Integer, ForeignKey("role.id", ondelete="CASCADE"), primary_key=True),
     Column("create_user", BigInteger, nullable=True, comment="创建人"),
-    Column("create_time", DateTime, server_default="CURRENT_TIMESTAMP", comment="创建时间"),
+    Column("create_time", DateTime, server_default=text("CURRENT_TIMESTAMP"), comment="创建时间"),
     Column("update_user", BigInteger, nullable=True, comment="更新人"),
-    Column("update_time", DateTime, server_default="CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP", comment="更新时间"),
+    Column("update_time", DateTime, server_default=text("CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP"), comment="更新时间"),
 )
 
 

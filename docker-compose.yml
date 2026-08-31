@@ -1,11 +1,12 @@
 services:
   backend:
+    container_name: ops-platform-backend
     build:
       context: .
       dockerfile: ops-backend/Dockerfile
     image: ops-platform-backend:latest
     env_file:
-      - ./ops-backend/.env.prod
+      - ./.env.prod
     environment:
       APP_ENV: prod
     expose:
@@ -21,6 +22,7 @@ services:
     restart: unless-stopped
 
   frontend:
+    container_name: ops-platform-frontend
     build:
       context: .
       dockerfile: ops-frontend/Dockerfile
