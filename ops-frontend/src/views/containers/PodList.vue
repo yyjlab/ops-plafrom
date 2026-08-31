@@ -6,7 +6,7 @@
       <el-select v-model="query.status" clearable placeholder="Pod 状态"><el-option label="Running" value="Running" /><el-option label="Pending" value="Pending" /><el-option label="Failed" value="Failed" /></el-select>
       <el-button type="primary" icon="el-icon-search" @click="load">查询</el-button>
     </div>
-    <el-table v-loading="loading" :data="items" row-key="name" class="data-table" empty-text="暂无 Pod 数据">
+    <el-table v-loading="loading" :data="pagedItems" row-key="name" class="data-table" empty-text="暂无 Pod 数据">
       <el-table-column prop="name" label="Pod 名称" min-width="280" show-overflow-tooltip />
       <el-table-column prop="application" label="应用" min-width="180" show-overflow-tooltip />
       <el-table-column label="状态" width="110"><template slot-scope="{ row }"><el-tag :type="statusType(row.status)" size="small">{{ row.status }}</el-tag></template></el-table-column>
@@ -16,6 +16,7 @@
       <el-table-column prop="running_time" label="运行时长" width="110" />
       <el-table-column label="操作" width="90" fixed="right" align="center"><template slot-scope="{ row }"><el-button type="text" icon="el-icon-document" @click="openLogs(row)">日志</el-button></template></el-table-column>
     </el-table>
+    <pagination v-show="items.length" :total="items.length" :page.sync="query.page" :limit.sync="query.limit" @pagination="handlePagination" />
     <el-dialog :title="`${selectedPod.name || ''} - 容器日志`" :visible.sync="logVisible" width="92%" top="3vh" append-to-body>
       <div class="pod-log-toolbar">
         <el-select v-model="logQuery.container" placeholder="选择容器" :disabled="logLoading">
@@ -39,8 +40,10 @@
 
 <script>
 import { getPodLogs, getPods } from '@/api/k8s'
+import Pagination from '@/components/Pagination'
 
 export default {
+  components: { Pagination },
   props: {
     environment: { type: String, required: true },
     title: { type: String, required: true }
@@ -49,7 +52,7 @@ export default {
     return {
       loading: false,
       items: [],
-      query: { application: '', status: '' },
+      query: { application: '', status: '', page: 1, limit: 20 },
       logVisible: false,
       logLoading: false,
       selectedPod: {},
@@ -59,6 +62,10 @@ export default {
     }
   },
   computed: {
+    pagedItems() {
+      const start = (this.query.page - 1) * this.query.limit
+      return this.items.slice(start, start + this.query.limit)
+    },
     filteredLogContent() {
       const keyword = this.logKeyword.trim().toLowerCase()
       if (!keyword) return this.logContent
@@ -102,7 +109,15 @@ export default {
     },
     load() {
       this.loading = true
-      getPods(this.environment, this.query).then(res => { this.items = res.data.items || [] }).finally(() => { this.loading = false })
+      const params = { application: this.query.application, status: this.query.status }
+      getPods(this.environment, params).then(res => {
+        this.items = res.data.items || []
+        this.query.page = 1
+      }).finally(() => { this.loading = false })
+    },
+    handlePagination({ page, limit }) {
+      this.query.page = page
+      this.query.limit = limit
     },
     openLogs(row) {
       this.selectedPod = row
