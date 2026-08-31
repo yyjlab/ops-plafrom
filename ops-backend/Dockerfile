@@ -6,6 +6,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+RUN pip config set global.index-url https://mirrors.huaweicloud.com/repository/pypi/simple
+
 COPY ops-backend/requirements.txt .
 RUN pip install -r requirements.txt
 
