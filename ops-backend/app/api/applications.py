@@ -13,7 +13,7 @@ from app.schemas.common import ApiResponse
 from app.services.release_service import default_interval, parse_jobs, refresh_jenkins_statuses, start_pre_release, start_prod_release, validate_pre_jenkins_settings, validate_prod_release_settings
 from app.services.release_status_service import ReleaseStatusService
 
-router = APIRouter(prefix="/api/v1", tags=["应用运维"])
+router = APIRouter(prefix="/api/v1", tags=["应用发布"])
 
 
 def _service_dict(item: Application) -> dict:

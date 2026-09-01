@@ -47,7 +47,7 @@ export const asyncRoutes = [
   },
   {
     path: '/applications', component: Layout, name: 'Applications', redirect: '/applications/pre', alwaysShow: true,
-    meta: { title: '应用运维', icon: 'release', roles: adminOnly }, children: [
+    meta: { title: '应用发布', icon: 'release', roles: adminOnly }, children: [
       { path: 'pre', name: 'PreDeployments', component: () => import('@/views/applications/PreDeployments'), meta: { title: '预发环境', icon: 'release', roles: adminOnly }},
       { path: 'prod', name: 'ProdDeployments', component: () => import('@/views/applications/ProdDeployments'), meta: { title: '生产环境', icon: 'release', roles: adminOnly }},
       { path: 'backend-status', name: 'BackendServiceStatus', component: () => import('@/views/applications/BackendServiceStatus'), meta: { title: '后端发布状态', icon: 'docker', roles: adminOnly }}

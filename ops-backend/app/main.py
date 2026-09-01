@@ -61,7 +61,7 @@ def _module_for_path(path: str) -> str:
     if "/tasks" in path:
         return "任务计划"
     if "/deployments" in path or "/applications" in path:
-        return "应用运维"
+        return "应用发布"
     if "/system/" in path:
         return "系统管理"
     return "认证"
