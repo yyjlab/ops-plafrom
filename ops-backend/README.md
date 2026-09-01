@@ -4,6 +4,8 @@ FastAPI 服务入口为 `app.main:app`，所有业务接口使用 `/api/v1` 前�
 
 新环境建议手工执行 [app/sql/001_init_schema.sql](app/sql/001_init_schema.sql) 创建全部表结构；后端启动也会仅创建缺失表，不会修改或删除已有表字段、索引和数据。已有数据库的后续结构变更使用经审核的独立 SQL 手工执行。该脚本不包含初始管理员密码；配置 `INITIAL_ADMIN_USERNAME`、`INITIAL_ADMIN_PASSWORD` 和 `INITIAL_ADMIN_NAME` 后首次启动后端，会自动初始化系统管理员及两种内置角色。
 
+已有数据库升级批次展示编号时，请在部署后端前执行 [app/sql/003_release_batch_display_number.sql](app/sql/003_release_batch_display_number.sql)。
+
 复制 `.env.dev.example` 为 `.env.dev` 后运行：
 
 ```bash

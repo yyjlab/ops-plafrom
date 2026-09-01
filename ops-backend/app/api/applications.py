@@ -2,6 +2,7 @@ from datetime import date, datetime, time, timedelta
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import case, func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -10,7 +11,7 @@ from app.core.timezone import beijing_now, format_datetime
 from app.models.application import Application, ReleaseBatch, ReleaseItem, ReleaseLog
 from app.schemas.application import ApplicationServiceCreate, ApplicationServiceUpdate, PreReleaseCreate
 from app.schemas.common import ApiResponse
-from app.services.release_service import default_interval, parse_jobs, precheck_release, refresh_jenkins_statuses, start_pre_release, start_prod_release, validate_pre_jenkins_settings, validate_prod_release_settings
+from app.services.release_service import default_interval, get_jenkins_console_tail, parse_jobs, precheck_release, refresh_jenkins_statuses, start_pre_release, start_prod_release, validate_pre_jenkins_settings, validate_prod_release_settings
 from app.services.release_status_service import ReleaseStatusService
 
 router = APIRouter(prefix="/api/v1", tags=["应用发布"])
@@ -42,7 +43,7 @@ def _release_result(status: str) -> tuple[str, str]:
 
 
 def _batch_dict(batch: ReleaseBatch, include_items: bool = False, db: Session | None = None) -> dict:
-    data = {"id": batch.id, "environment": batch.environment, "release_type": batch.release_type, "branch": batch.branch, "interval_seconds": batch.interval_seconds, "status": batch.status, "total_count": batch.total_count, "success_count": batch.success_count, "failure_count": batch.failure_count, "triggered_name": batch.triggered_name, "started_at": format_datetime(batch.started_at), "finished_at": format_datetime(batch.finished_at), "create_time": format_datetime(batch.create_time)}
+    data = {"id": batch.id, "batch_no": batch.batch_no or str(batch.id), "environment": batch.environment, "release_type": batch.release_type, "branch": batch.branch, "interval_seconds": batch.interval_seconds, "status": batch.status, "total_count": batch.total_count, "success_count": batch.success_count, "failure_count": batch.failure_count, "triggered_name": batch.triggered_name, "started_at": format_datetime(batch.started_at), "finished_at": format_datetime(batch.finished_at), "create_time": format_datetime(batch.create_time)}
     if db:
         items = db.query(ReleaseItem).filter(ReleaseItem.release_batch_id == batch.id).order_by(ReleaseItem.sequence.asc()).all()
         data["service_names"] = [item.job_name for item in items]
@@ -51,6 +52,31 @@ def _batch_dict(batch: ReleaseBatch, include_items: bool = False, db: Session | 
         data["items"] = [_item_dict(item) for item in items]
         data["logs"] = [{"id": log.id, "level": log.level, "message": log.message, "create_time": format_datetime(log.create_time)} for log in db.query(ReleaseLog).filter(ReleaseLog.release_batch_id == batch.id).order_by(ReleaseLog.id.asc()).all()]
     return data
+
+
+def _next_batch_no(db: Session) -> str:
+    """Allocate a readable per-hour number; the unique index resolves concurrent requests."""
+    prefix = beijing_now().strftime("%Y%m%d%H")
+    suffixes = []
+    for (value,) in db.query(ReleaseBatch.batch_no).filter(ReleaseBatch.batch_no.like(f"{prefix}-%")).all():
+        try:
+            suffixes.append(int(value.rsplit("-", 1)[1]))
+        except (AttributeError, IndexError, ValueError):
+            continue
+    return f"{prefix}-{max(suffixes, default=0) + 1:02d}"
+
+
+def _new_release_batch(db: Session, **kwargs) -> ReleaseBatch:
+    for _ in range(3):
+        batch = ReleaseBatch(batch_no=_next_batch_no(db), **kwargs)
+        db.add(batch)
+        try:
+            db.flush()
+            return batch
+        except IntegrityError:
+            # Another request consumed the same hourly sequence; retry with a new one.
+            db.rollback()
+    raise ValueError("生成发布批次号失败，请重试")
 
 
 @router.get("/application-services")
@@ -162,6 +188,20 @@ def refresh_pre_release_jenkins_status(batch_id: int, db: Session = Depends(get_
     return ApiResponse.ok(data=_batch_dict(batch, include_items=True, db=db), msg="Jenkins 状态已刷新")
 
 
+@router.get("/pre-releases/items/{item_id}/jenkins-console")
+def get_pre_release_jenkins_console(item_id: int, lines: int = Query(500, ge=50, le=2000), db: Session = Depends(get_db), _=Depends(require_system_admin)):
+    row = db.query(ReleaseItem, ReleaseBatch).join(ReleaseBatch, ReleaseBatch.id == ReleaseItem.release_batch_id).filter(ReleaseItem.id == item_id, ReleaseBatch.environment == "pre").first()
+    if not row:
+        return ApiResponse.error("发布明细不存在")
+    item, batch = row
+    try:
+        refresh_jenkins_statuses(db, batch)
+        db.refresh(item)
+        return ApiResponse.ok(data=get_jenkins_console_tail(batch, item, lines))
+    except ValueError as exc:
+        return ApiResponse.error(str(exc))
+
+
 @router.post("/pre-releases")
 def create_pre_release(data: PreReleaseCreate, db: Session = Depends(get_db), current_user=Depends(require_system_admin)):
     try:
@@ -172,9 +212,7 @@ def create_pre_release(data: PreReleaseCreate, db: Session = Depends(get_db), cu
         return ApiResponse.error(str(exc))
     if not precheck["ok"]:
         return ApiResponse.error("发布前检查未通过，请先点击发布前检查查看失败项")
-    batch = ReleaseBatch(environment="pre", release_type=data.release_type, branch=data.branch.strip(), interval_seconds=data.interval_seconds, source_content=data.jobs_content, total_count=len(jobs), triggered_by=current_user.id, triggered_name=current_user.username, create_user=current_user.id, update_user=current_user.id)
-    db.add(batch)
-    db.flush()
+    batch = _new_release_batch(db, environment="pre", release_type=data.release_type, branch=data.branch.strip(), interval_seconds=data.interval_seconds, source_content=data.jobs_content, total_count=len(jobs), triggered_by=current_user.id, triggered_name=current_user.username, create_user=current_user.id, update_user=current_user.id)
     for sequence, job_name in enumerate(jobs, start=1):
         db.add(ReleaseItem(release_batch_id=batch.id, job_name=job_name, sequence=sequence, create_user=current_user.id, update_user=current_user.id))
     db.commit()
@@ -207,6 +245,14 @@ def release_dashboard(
         query = query.filter(ReleaseBatch.release_type == release_type)
     if keyword:
         query = query.filter(ReleaseItem.job_name.contains(keyword))
+    latest_items = query.with_entities(
+        ReleaseItem.id.label("item_id"),
+        func.row_number().over(
+            partition_by=(ReleaseBatch.environment, ReleaseBatch.release_type, ReleaseItem.job_name),
+            order_by=(ReleaseBatch.create_time.desc(), ReleaseBatch.id.desc(), ReleaseItem.id.desc()),
+        ).label("release_rank"),
+    ).subquery()
+    query = query.join(latest_items, latest_items.c.item_id == ReleaseItem.id).filter(latest_items.c.release_rank == 1)
     total = query.count()
     summary = query.with_entities(
         func.sum(case((ReleaseItem.status == "success", 1), else_=0)),
@@ -221,6 +267,7 @@ def release_dashboard(
             {
                 "id": item.id,
                 "batch_id": batch.id,
+                "batch_no": batch.batch_no or str(batch.id),
                 "service_name": item.job_name,
                 "environment": batch.environment,
                 "release_type": batch.release_type,
@@ -296,6 +343,20 @@ def refresh_prod_release_jenkins_status(batch_id: int, db: Session = Depends(get
     return ApiResponse.ok(data=_batch_dict(batch, include_items=True, db=db), msg="Jenkins 状态已刷新")
 
 
+@router.get("/prod-releases/items/{item_id}/jenkins-console")
+def get_prod_release_jenkins_console(item_id: int, lines: int = Query(500, ge=50, le=2000), db: Session = Depends(get_db), _=Depends(require_system_admin)):
+    row = db.query(ReleaseItem, ReleaseBatch).join(ReleaseBatch, ReleaseBatch.id == ReleaseItem.release_batch_id).filter(ReleaseItem.id == item_id, ReleaseBatch.environment == "prod").first()
+    if not row:
+        return ApiResponse.error("发布明细不存在")
+    item, batch = row
+    try:
+        refresh_jenkins_statuses(db, batch)
+        db.refresh(item)
+        return ApiResponse.ok(data=get_jenkins_console_tail(batch, item, lines))
+    except ValueError as exc:
+        return ApiResponse.error(str(exc))
+
+
 @router.post("/prod-releases")
 def create_prod_release(data: PreReleaseCreate, db: Session = Depends(get_db), current_user=Depends(require_system_admin)):
     try:
@@ -306,9 +367,7 @@ def create_prod_release(data: PreReleaseCreate, db: Session = Depends(get_db), c
         return ApiResponse.error(str(exc))
     if not precheck["ok"]:
         return ApiResponse.error("发布前检查未通过，请先点击发布前检查查看失败项")
-    batch = ReleaseBatch(environment="prod", release_type=data.release_type, branch=data.branch.strip(), interval_seconds=data.interval_seconds, source_content=data.jobs_content, total_count=len(jobs), triggered_by=current_user.id, triggered_name=current_user.username, create_user=current_user.id, update_user=current_user.id)
-    db.add(batch)
-    db.flush()
+    batch = _new_release_batch(db, environment="prod", release_type=data.release_type, branch=data.branch.strip(), interval_seconds=data.interval_seconds, source_content=data.jobs_content, total_count=len(jobs), triggered_by=current_user.id, triggered_name=current_user.username, create_user=current_user.id, update_user=current_user.id)
     for sequence, job_name in enumerate(jobs, start=1):
         mode = "jenkins" if data.release_type == "frontend" or job_name == "mall-back" else "k8s"
         db.add(ReleaseItem(release_batch_id=batch.id, job_name=job_name, sequence=sequence, deploy_mode=mode, create_user=current_user.id, update_user=current_user.id))

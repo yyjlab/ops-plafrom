@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS `application` (
 
 CREATE TABLE IF NOT EXISTS `release_batch` (
   `id` BIGINT NOT NULL AUTO_INCREMENT COMMENT '发布批次主键',
+  `batch_no` VARCHAR(20) DEFAULT NULL COMMENT '展示批次号，格式 yyyyMMddHH-序号',
   `environment` VARCHAR(20) NOT NULL DEFAULT 'pre' COMMENT '发布环境：pre预发、prod生产',
   `release_type` VARCHAR(20) NOT NULL COMMENT '发布类型：frontend前端、backend后端',
   `branch` VARCHAR(200) NOT NULL DEFAULT 'origin/master' COMMENT '发布分支或版本标识',
@@ -85,6 +86,7 @@ CREATE TABLE IF NOT EXISTS `release_batch` (
   `update_user` BIGINT DEFAULT NULL COMMENT '更新人',
   `update_time` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
   PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_release_batch_batch_no` (`batch_no`),
   KEY `idx_release_batch_environment_status` (`environment`, `status`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='应用发布批次';
 

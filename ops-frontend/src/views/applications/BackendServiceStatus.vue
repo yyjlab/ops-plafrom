@@ -14,7 +14,7 @@
       <el-table-column prop="batch_id" label="最近批次" min-width="100" align="center" />
       <el-table-column prop="release_count" label="发布次数" min-width="100" align="center" />
       <el-table-column prop="published_time" label="最后发布时间" min-width="175" align="center" />
-      <el-table-column label="当前镜像" min-width="220" show-overflow-tooltip><template slot-scope="{ row }">{{ row.current_image || '-' }}</template></el-table-column>
+      <el-table-column label="当前镜像" min-width="260"><template slot-scope="{ row }"><div v-if="row.current_image" class="image-cell"><el-tooltip :content="row.current_image" placement="top-start"><span class="image-value">{{ row.current_image }}</span></el-tooltip><el-tooltip content="复制完整镜像地址" placement="top"><el-button class="copy-image-button" type="text" icon="el-icon-document-copy" @click="copyImage(row.current_image)" /></el-tooltip></div><span v-else>-</span></template></el-table-column>
       <el-table-column label="副本就绪" min-width="115" align="center"><template slot-scope="{ row }">{{ row.available_replicas }}/{{ row.desired_replicas }}</template></el-table-column>
       <el-table-column label="Pod 就绪" min-width="105" align="center"><template slot-scope="{ row }">{{ row.ready_pods }}/{{ row.pod_count }}</template></el-table-column>
       <el-table-column prop="restart_count" label="重启" min-width="80" align="center" />
@@ -70,11 +70,23 @@ export default {
       if (this.items.some(item => item.health_status === 'deploying')) this.refreshTimer = setTimeout(this.load, 10000)
     },
     search() { this.query.page = 1; this.load() },
+    copyImage(value) {
+      const input = document.createElement('textarea')
+      input.value = value
+      input.setAttribute('readonly', '')
+      input.style.position = 'fixed'
+      input.style.opacity = '0'
+      document.body.appendChild(input)
+      input.select()
+      const copied = document.execCommand('copy')
+      document.body.removeChild(input)
+      this.$message[copied ? 'success' : 'error'](copied ? '镜像地址已复制' : '复制失败，请手工复制')
+    },
     showPods(row) { this.selected = row; this.podVisible = true }
   }
 }
 </script>
 
 <style scoped>
-.status-toolbar ::v-deep .el-date-editor { width: 260px; }.summary-strip { align-items: center; border-bottom: 1px solid #e7edf5; color: #66758c; display: flex; gap: 28px; margin: 0 0 16px; padding: 0 0 14px; }.summary-strip b { color: #253858; font-size: 18px; margin-left: 4px; }.summary-success b { color: #52a63a; }.summary-danger b { color: #e05252; }.summary-pending b { color: #d68a25; }.pod-summary { color: #66758c; margin-bottom: 14px; }@media (max-width: 900px) { .summary-strip { flex-wrap: wrap; gap: 10px 20px; } }
+.status-toolbar ::v-deep .el-date-editor { width: 260px; }.summary-strip { align-items: center; border-bottom: 1px solid #e7edf5; color: #66758c; display: flex; gap: 28px; margin: 0 0 16px; padding: 0 0 14px; }.summary-strip b { color: #253858; font-size: 18px; margin-left: 4px; }.summary-success b { color: #52a63a; }.summary-danger b { color: #e05252; }.summary-pending b { color: #d68a25; }.pod-summary { color: #66758c; margin-bottom: 14px; }.image-cell { align-items: center; display: flex; gap: 4px; min-width: 0; }.image-value { cursor: default; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }.copy-image-button { flex: 0 0 auto; padding: 0; }@media (max-width: 900px) { .summary-strip { flex-wrap: wrap; gap: 10px 20px; } }
 </style>

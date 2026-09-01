@@ -177,6 +177,22 @@ def _jenkins_json(url: str, base_url: str, username: str, password: str, timeout
         return 0, {}, f"Jenkins 响应不是合法 JSON：{exc}"
 
 
+def _jenkins_text(url: str, base_url: str, username: str, password: str, timeout: int, verify_tls: bool) -> tuple[int, str]:
+    opener = _jenkins_opener(verify_tls)
+    auth_header = _jenkins_auth_header(username, password)
+    headers = {"Authorization": auth_header}
+    headers.update(_jenkins_crumb(base_url, auth_header, opener, timeout))
+    request = Request(url, method="GET", headers=headers)
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            return response.status, response.read().decode("utf-8", errors="replace")
+    except HTTPError as exc:
+        message = exc.read().decode("utf-8", errors="replace").strip() or str(exc.reason)
+        return exc.code, message
+    except URLError as exc:
+        return 0, f"Jenkins 请求异常：{exc.reason}"
+
+
 def _recalculate_batch_status(db, batch: ReleaseBatch) -> None:
     all_items = db.query(ReleaseItem).filter(ReleaseItem.release_batch_id == batch.id).all()
     batch.success_count = sum(1 for item in all_items if item.status == "success")
@@ -357,6 +373,31 @@ def refresh_jenkins_statuses(db, batch: ReleaseBatch) -> None:
     if changed:
         _recalculate_batch_status(db, batch)
         db.commit()
+
+
+def get_jenkins_console_tail(batch: ReleaseBatch, item: ReleaseItem, max_lines: int = 500) -> dict:
+    if item.deploy_mode != "jenkins":
+        raise ValueError("该发布项不是 Jenkins 发布")
+    build_url = (item.jenkins_build_url or item.jenkins_queue_url or "").rstrip("/")
+    if not build_url or "/queue/" in build_url:
+        raise ValueError("尚未获取到 Jenkins 构建地址，请先刷新状态")
+    base_url, username, password, timeout, verify_tls = _jenkins_settings_for_batch(batch)
+    if not base_url or not username or not password:
+        raise ValueError("未配置 Jenkins 地址、账号或 API Token")
+    status_code, console = _jenkins_text(f"{build_url}/consoleText", base_url, username, password, timeout, verify_tls)
+    if status_code != 200:
+        raise ValueError(f"获取 Jenkins 日志失败，HTTP {status_code or '请求异常'}：{console}")
+    lines = console.splitlines()
+    tail_lines = lines[-max_lines:]
+    return {
+        "job_name": item.job_name,
+        "build_number": item.jenkins_build_number,
+        "build_url": build_url,
+        "jenkins_result": item.jenkins_result,
+        "total_lines": len(lines),
+        "returned_lines": len(tail_lines),
+        "console": "\n".join(tail_lines),
+    }
 
 
 def _trigger_job(job_name: str, branch: str, release_type: str) -> tuple[int, str, str]:

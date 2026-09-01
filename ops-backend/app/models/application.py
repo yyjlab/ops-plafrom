@@ -26,6 +26,7 @@ class ReleaseBatch(AuditColumns, Base):
     __tablename__ = "release_batch"
 
     id = Column(BigInteger, primary_key=True, autoincrement=True)
+    batch_no = Column(String(20), nullable=True, unique=True, comment="展示批次号，格式 yyyyMMddHH-序号")
     environment = Column(String(20), nullable=False, default="pre", index=True)
     release_type = Column(String(20), nullable=False, comment="frontend/backend")
     branch = Column(String(200), nullable=False, default="origin/master")
