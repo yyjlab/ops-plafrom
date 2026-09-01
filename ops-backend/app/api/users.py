@@ -3,6 +3,7 @@ from sqlalchemy.orm import Session
 
 from app.core.deps import get_db, require_system_admin
 from app.core.security import hash_password
+from app.core.timezone import format_datetime
 from app.models.user import Role, User
 from app.schemas.common import ApiResponse
 from app.schemas.user import UserCreate, UserPasswordReset, UserUpdate
@@ -12,7 +13,7 @@ _ROLE_NAMES = ("system_admin", "normal_user")
 
 
 def _user_dict(user: User) -> dict:
-    return {"id": user.id, "username": user.username, "display_name": user.real_name or "", "is_active": user.is_disabled == 1, "role_ids": [role.id for role in user.roles], "roles": [role.name for role in user.roles], "last_login_time": user.last_login_time, "create_time": user.create_time}
+    return {"id": user.id, "username": user.username, "display_name": user.real_name or "", "is_active": user.is_disabled == 1, "role_ids": [role.id for role in user.roles], "roles": [role.name for role in user.roles], "last_login_time": format_datetime(user.last_login_time), "create_time": format_datetime(user.create_time)}
 
 
 def _roles_for_ids(db: Session, role_ids: list[int]) -> list[Role]:

@@ -41,5 +41,16 @@ class TaskUpdate(BaseModel):
     description: str | None = Field(default=None, max_length=500)
     enabled: int | None = None
 
-    _validate_task_type = field_validator("type")(TaskBase.validate_task_type)
-    _validate_command = field_validator("command")(TaskBase.validate_command)
+    @field_validator("type")
+    @classmethod
+    def validate_task_type(cls, value: str | None) -> str | None:
+        if value is not None and value not in _TASK_TYPES:
+            raise ValueError("任务类型仅支持 shell 或 python")
+        return value
+
+    @field_validator("command")
+    @classmethod
+    def validate_command(cls, value: str | None) -> str | None:
+        if value and _SCRIPT_PATH_PLACEHOLDER not in value:
+            raise ValueError("执行命令必须包含 ${script_path}")
+        return value

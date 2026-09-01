@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
 from app.core.deps import get_db, require_system_admin
+from app.core.timezone import format_datetime
 from app.models.task import ScheduledTask, TaskLog
 from app.schemas.common import ApiResponse
 from app.schemas.task import TaskCreate, TaskUpdate
@@ -11,11 +12,11 @@ router = APIRouter(prefix="/api/v1/tasks", tags=["任务计划"])
 
 
 def _task_dict(task: ScheduledTask) -> dict:
-    return {"id": task.id, "name": task.name, "type": task.type, "cron": task.cron or "", "command": task.command or task_service.default_command(task.type), "content": task.content or "", "description": task.description or "", "enabled": task.enabled, "status": task.status or "idle", "create_user": task.create_user, "create_time": task.create_time, "update_user": task.update_user, "update_time": task.update_time}
+    return {"id": task.id, "name": task.name, "type": task.type, "cron": task.cron or "", "command": task.command or task_service.default_command(task.type), "content": task.content or "", "description": task.description or "", "enabled": task.enabled, "status": task.status or "idle", "create_user": task.create_user, "create_time": format_datetime(task.create_time), "update_user": task.update_user, "update_time": format_datetime(task.update_time)}
 
 
 def _log_dict(log: TaskLog) -> dict:
-    return {"id": log.id, "task_id": log.task_id, "status": log.status, "start_time": log.start_time, "end_time": log.end_time, "duration": log.duration, "output": log.output or "", "error_message": log.error_msg or "", "trigger_type": log.trigger_type or "scheduled", "triggered_by": log.triggered_by, "script_sha256": log.script_sha256 or "", "create_time": log.create_time}
+    return {"id": log.id, "task_id": log.task_id, "status": log.status, "start_time": format_datetime(log.start_time), "end_time": format_datetime(log.end_time), "duration": log.duration, "output": log.output or "", "error_message": log.error_msg or "", "trigger_type": log.trigger_type or "scheduled", "triggered_by": log.triggered_by, "script_sha256": log.script_sha256 or "", "create_time": format_datetime(log.create_time)}
 
 
 @router.get("")
@@ -32,6 +33,10 @@ def list_tasks(page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=2
 
 @router.post("")
 def create_task(data: TaskCreate, db: Session = Depends(get_db), current_user=Depends(require_system_admin)):
+    try:
+        task_service.validate_cron(data.cron or "")
+    except ValueError as exc:
+        return ApiResponse.error(str(exc))
     task = ScheduledTask(**data.model_dump(), create_user=current_user.id, update_user=current_user.id)
     db.add(task)
     db.commit()
@@ -46,7 +51,13 @@ def update_task(task_id: int, data: TaskUpdate, db: Session = Depends(get_db), _
     task = db.query(ScheduledTask).filter(ScheduledTask.id == task_id).first()
     if not task:
         return ApiResponse.error("任务不存在")
-    for field, value in data.model_dump(exclude_none=True).items():
+    values = data.model_dump(exclude_none=True)
+    if "cron" in values:
+        try:
+            task_service.validate_cron(values["cron"] or "")
+        except ValueError as exc:
+            return ApiResponse.error(str(exc))
+    for field, value in values.items():
         setattr(task, field, value)
     task.update_user = _.id
     db.commit()

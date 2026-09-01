@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from app.core.config import settings
+from app.core.timezone import beijing_now
 from app.db.session import SessionLocal
 from app.models.resource import CloudServer, CloudServerMetric, IdleServerDiscovery
 from app.services.huawei_ecs_service import HuaweiEcsService
@@ -42,10 +43,10 @@ class HuaweiIdleService:
             unsynced_server_exists = (
                 db.query(CloudServer.id)
                 .outerjoin(CloudServerMetric, CloudServerMetric.server_id == CloudServer.id)
-                .filter(CloudServer.status == "ACTIVE", CloudServerMetric.id.is_(None))
+                .filter(CloudServer.is_active == 1, CloudServer.status == "ACTIVE", CloudServerMetric.id.is_(None))
                 .first()
             )
-            return bool(unsynced_server_exists) or latest[0] <= datetime.now() - timedelta(days=settings.huawei_idle_sync_interval_days)
+            return bool(unsynced_server_exists) or latest[0] <= beijing_now() - timedelta(days=settings.huawei_idle_sync_interval_days)
         finally:
             db.close()
 
@@ -155,13 +156,14 @@ class HuaweiIdleService:
             raise RuntimeError("闲置主机监控同步正在执行，请稍后再试")
 
         # End yesterday to prevent a partially aggregated current-day point.
-        now = datetime.now()
+        now = beijing_now()
         window_end = now.replace(hour=0, minute=0, second=0, microsecond=0)
         window_start = window_end - timedelta(days=30)
         db = SessionLocal()
         try:
             servers = db.query(CloudServer).filter(
                 CloudServer.provider == "huawei",
+                CloudServer.is_active == 1,
                 CloudServer.status == "ACTIVE",
             ).all()
             grouped: dict[str, list[CloudServer]] = {}

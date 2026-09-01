@@ -5,9 +5,9 @@
       <el-button type="primary" icon="el-icon-plus" @click="openCreate">创建任务</el-button>
     </div>
     <div class="page-toolbar">
-      <el-input v-model="query.keyword" clearable placeholder="任务名称" @keyup.enter.native="load" />
-      <el-select v-model="query.enabled" clearable placeholder="启用状态"><el-option label="启用" :value="1" /><el-option label="停用" :value="0" /></el-select>
-      <el-button type="primary" icon="el-icon-search" @click="load">查询</el-button>
+      <el-input v-model="query.keyword" clearable placeholder="任务名称" @keyup.enter.native="search" />
+      <el-select v-model="query.enabled" clearable placeholder="启用状态" @change="search"><el-option label="启用" :value="1" /><el-option label="停用" :value="0" /></el-select>
+      <el-button type="primary" icon="el-icon-search" @click="search">查询</el-button>
     </div>
     <el-table v-loading="loading" :data="items" class="data-table">
       <el-table-column prop="name" label="任务名称" min-width="150" />
@@ -86,6 +86,10 @@ export default {
         this.items = res.data.items || []
         this.total = res.data.total || 0
       }).finally(() => { this.loading = false })
+    },
+    search() {
+      this.query.page = 1
+      this.load()
     },
     openCreate() {
       this.editing = null

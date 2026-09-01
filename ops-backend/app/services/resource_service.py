@@ -1,5 +1,6 @@
-from datetime import datetime, timedelta
+from datetime import timedelta
 
+from app.core.timezone import beijing_now, format_datetime
 from app.core.config import settings
 from app.db.session import SessionLocal
 from app.models.resource import CloudServer, CloudServerMetric, IdleServerDiscovery
@@ -38,9 +39,9 @@ class ResourceService:
                         "vcpu": item.vcpu,
                         "memory_gb": item.memory_gb,
                         "os_type": item.os_type,
-                        "last_sync_time": item.last_sync_time,
-                        "create_time": item.create_time,
-                        "update_time": item.update_time,
+                        "last_sync_time": format_datetime(item.last_sync_time),
+                        "create_time": format_datetime(item.create_time),
+                        "update_time": format_datetime(item.update_time),
                     }
                     for item in records
                 ],
@@ -63,6 +64,8 @@ class ResourceService:
                 # Only current, unconfirmed candidates are actionable. A cloud
                 # inventory change does not remove a pending idle finding.
                 .filter(
+                    CloudServer.is_active == 1,
+                    CloudServer.status == "ACTIVE",
                     IdleServerDiscovery.status == "pending",
                     IdleServerDiscovery.trigger_criteria.contains(criterion),
                     usage_column <= settings.huawei_idle_threshold_percent,
@@ -82,8 +85,8 @@ class ResourceService:
                         "cpu_usage_avg": discovery.cpu_usage_avg,
                         "memory_usage_avg": discovery.memory_usage_avg,
                         "status": discovery.status,
-                        "metric_update_time": metric.update_time if metric else None,
-                        "confirm_expire_time": discovery.confirm_expire_time,
+                        "metric_update_time": format_datetime(metric.update_time) if metric else "",
+                        "confirm_expire_time": format_datetime(discovery.confirm_expire_time),
                         "trigger_criteria": discovery.trigger_criteria,
                     }
                     for discovery, server, metric in records
@@ -101,6 +104,7 @@ class ResourceService:
                 .outerjoin(CloudServerMetric, CloudServerMetric.server_id == CloudServer.id)
                 .filter(
                     CloudServer.provider == "huawei",
+                    CloudServer.is_active == 1,
                     CloudServer.status == "ACTIVE",
                     (
                         CloudServerMetric.id.is_(None)
@@ -123,7 +127,7 @@ class ResourceService:
                         "memory_usage_avg": metric.memory_usage_avg if metric else None,
                         "cpu_sample_count": metric.cpu_sample_count if metric else 0,
                         "memory_sample_count": metric.memory_sample_count if metric else 0,
-                        "sample_time": metric.sample_time if metric else None,
+                        "sample_time": format_datetime(metric.sample_time) if metric else "",
                     }
                     for server, metric in records
                 ],
@@ -139,7 +143,7 @@ class ResourceService:
                 raise ValueError("闲置主机记录不存在")
             if discovery.status != "pending":
                 raise ValueError("仅待确认的闲置主机可以确认")
-            now = datetime.now()
+            now = beijing_now()
             discovery.status = "confirmed"
             discovery.handled_user = user_id
             discovery.handled_time = now

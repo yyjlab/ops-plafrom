@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
 from app.core.deps import get_db, require_system_admin
+from app.core.timezone import format_datetime
 from app.models.audit import OperationLog
 from app.schemas.common import ApiResponse
 
@@ -24,4 +25,4 @@ def list_operation_logs(
         query = query.filter(OperationLog.username.contains(username))
     total = query.count()
     records = query.order_by(OperationLog.id.desc()).offset((page - 1) * page_size).limit(page_size).all()
-    return ApiResponse.ok(data={"total": total, "items": [{"id": item.id, "username": item.username, "module": item.module, "action": item.action, "method": item.method, "path": item.path, "client_ip": item.client_ip, "status_code": item.status_code, "detail": item.detail, "create_time": item.create_time} for item in records]})
+    return ApiResponse.ok(data={"total": total, "items": [{"id": item.id, "username": item.username, "module": item.module, "action": item.action, "method": item.method, "path": item.path, "client_ip": item.client_ip, "status_code": item.status_code, "detail": item.detail, "create_time": format_datetime(item.create_time)} for item in records]})

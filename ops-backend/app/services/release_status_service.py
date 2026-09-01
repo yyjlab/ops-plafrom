@@ -1,7 +1,6 @@
 from datetime import date, datetime, time, timedelta
 
-from sqlalchemy import func
-
+from app.core.timezone import beijing_now, format_datetime
 from app.db.session import SessionLocal
 from app.models.application import ReleaseBatch, ReleaseItem
 from app.services.k8s_service import K8sService
@@ -22,7 +21,7 @@ class ReleaseStatusService:
         db = SessionLocal()
         clients: dict[str, K8sService] = {}
         try:
-            published_time = func.coalesce(ReleaseItem.finished_at, ReleaseItem.triggered_at, ReleaseBatch.create_time)
+            published_time = ReleaseBatch.create_time
             query = (
                 db.query(ReleaseItem, ReleaseBatch)
                 .join(ReleaseBatch, ReleaseBatch.id == ReleaseItem.release_batch_id)
@@ -80,9 +79,9 @@ class ReleaseStatusService:
                     "environment": batch.environment,
                     "batch_id": batch.id,
                     "release_count": record["release_count"],
-                    "published_time": item.finished_at or item.triggered_at or batch.create_time,
+                    "published_time": format_datetime(batch.create_time),
                     "target_image": item.target_image or "",
-                    "check_time": datetime.now(),
+                    "check_time": format_datetime(beijing_now()),
                     **health,
                 })
 

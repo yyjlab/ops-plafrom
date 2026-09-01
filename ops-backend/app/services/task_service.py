@@ -1,21 +1,23 @@
 """APScheduler-based task scheduler. Imported as a module-level singleton."""
 
 import hashlib
+import logging
 import os
 import shlex
 import subprocess
 import tempfile
 import threading
-from datetime import datetime
 from typing import TYPE_CHECKING
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from app.core.config import settings
+from app.core.timezone import beijing_now
 
 if TYPE_CHECKING:
     from app.models.task import ScheduledTask
 
+logger = logging.getLogger(__name__)
 _scheduler = BackgroundScheduler(timezone="Asia/Shanghai")
 _SCRIPT_PATH_PLACEHOLDER = "${script_path}"
 _DEFAULT_COMMANDS = {"shell": "bash ${script_path}", "python": "python ${script_path}"}
@@ -23,6 +25,26 @@ _DEFAULT_COMMANDS = {"shell": "bash ${script_path}", "python": "python ${script_
 
 def default_command(task_type: str) -> str:
     return _DEFAULT_COMMANDS.get(task_type, "")
+
+
+def build_cron_trigger(cron: str) -> CronTrigger:
+    parts = cron.strip().split()
+    if len(parts) != 5:
+        raise ValueError("Cron 表达式必须是 5 段：分钟 小时 日 月 星期")
+    minute, hour, day, month, day_of_week = parts
+    return CronTrigger(
+        minute=minute,
+        hour=hour,
+        day=day,
+        month=month,
+        day_of_week=day_of_week,
+        timezone="Asia/Shanghai",
+    )
+
+
+def validate_cron(cron: str) -> None:
+    if cron.strip():
+        build_cron_trigger(cron)
 
 
 def start_scheduler() -> None:
@@ -39,18 +61,8 @@ def stop_scheduler() -> None:
 def add_job(task: "ScheduledTask") -> None:
     if not task.cron:
         return
-    parts = task.cron.strip().split()
-    if len(parts) != 5:
-        return
-    minute, hour, day, month, day_of_week = parts
     try:
-        trigger = CronTrigger(
-            minute=minute,
-            hour=hour,
-            day=day,
-            month=month,
-            day_of_week=day_of_week,
-        )
+        trigger = build_cron_trigger(task.cron)
         _scheduler.add_job(
             func=_execute_task,
             trigger=trigger,
@@ -59,7 +71,7 @@ def add_job(task: "ScheduledTask") -> None:
             replace_existing=True,
         )
     except Exception:
-        pass
+        logger.exception("Failed to schedule task id=%s cron=%s", task.id, task.cron)
 
 
 def remove_job(task_id: int) -> None:
@@ -118,7 +130,7 @@ def _execute_task(
     from app.models.task import ScheduledTask, TaskLog
 
     db = SessionLocal()
-    start = datetime.now()
+    start = beijing_now()
     output = ""
     error_msg = ""
     status = "success"
@@ -163,7 +175,7 @@ def _execute_task(
         status = "failed"
         error_msg = str(exc)
     finally:
-        end = datetime.now()
+        end = beijing_now()
         duration = (end - start).total_seconds()
 
         log = TaskLog(
