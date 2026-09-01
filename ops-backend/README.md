@@ -6,6 +6,10 @@ FastAPI 服务入口为 `app.main:app`，所有业务接口使用 `/api/v1` 前�
 
 已有数据库升级批次展示编号时，请在部署后端前执行 [app/sql/003_release_batch_display_number.sql](app/sql/003_release_batch_display_number.sql)。
 
+新增系统配置模块时，请执行 [app/sql/004_system_config.sql](app/sql/004_system_config.sql)。
+
+启用定时任务失败通知前，请执行 [app/sql/005_task_failure_notification.sql](app/sql/005_task_failure_notification.sql)，并在系统配置中填写 SMTP 或钉钉机器人。
+
 复制 `.env.dev.example` 为 `.env.dev` 后运行：
 
 ```bash

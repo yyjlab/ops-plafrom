@@ -7,12 +7,13 @@ from app.models.task import ScheduledTask, TaskLog
 from app.schemas.common import ApiResponse
 from app.schemas.task import TaskCreate, TaskUpdate
 from app.services import task_service
+from app.services.system_config_service import notification_channel_available
 
 router = APIRouter(prefix="/api/v1/tasks", tags=["任务计划"])
 
 
 def _task_dict(task: ScheduledTask) -> dict:
-    return {"id": task.id, "name": task.name, "type": task.type, "cron": task.cron or "", "command": task.command or task_service.default_command(task.type), "content": task.content or "", "description": task.description or "", "enabled": task.enabled, "status": task.status or "idle", "create_user": task.create_user, "create_time": format_datetime(task.create_time), "update_user": task.update_user, "update_time": format_datetime(task.update_time)}
+    return {"id": task.id, "name": task.name, "type": task.type, "cron": task.cron or "", "command": task.command or task_service.default_command(task.type), "content": task.content or "", "description": task.description or "", "enabled": task.enabled, "notify_on_failure": task.notify_on_failure, "notify_emails": task.notify_emails or "", "status": task.status or "idle", "create_user": task.create_user, "create_time": format_datetime(task.create_time), "update_user": task.update_user, "update_time": format_datetime(task.update_time)}
 
 
 def _log_dict(log: TaskLog) -> dict:
@@ -37,6 +38,8 @@ def create_task(data: TaskCreate, db: Session = Depends(get_db), current_user=De
         task_service.validate_cron(data.cron or "")
     except ValueError as exc:
         return ApiResponse.error(str(exc))
+    if data.notify_on_failure and not notification_channel_available(db, [item for item in data.notify_emails.split(",") if item]):
+        return ApiResponse.error("失败通知已开启，但未配置可用的收件邮箱 SMTP 或钉钉机器人")
     task = ScheduledTask(**data.model_dump(), create_user=current_user.id, update_user=current_user.id)
     db.add(task)
     db.commit()
@@ -59,6 +62,8 @@ def update_task(task_id: int, data: TaskUpdate, db: Session = Depends(get_db), _
             return ApiResponse.error(str(exc))
     for field, value in values.items():
         setattr(task, field, value)
+    if ("notify_on_failure" in values or "notify_emails" in values) and task.notify_on_failure and not notification_channel_available(db, [item for item in (task.notify_emails or "").split(",") if item]):
+        return ApiResponse.error("失败通知已开启，但未配置可用的收件邮箱 SMTP 或钉钉机器人")
     task.update_user = _.id
     db.commit()
     db.refresh(task)

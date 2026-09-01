@@ -14,6 +14,7 @@
       <el-table-column label="类型" width="100"><template slot-scope="{ row }">{{ typeLabel(row.type) }}</template></el-table-column>
       <el-table-column prop="cron" label="Cron" min-width="150" />
       <el-table-column label="启用" width="90"><template slot-scope="{ row }"><el-tag :type="row.enabled ? 'success' : 'info'" size="small">{{ row.enabled ? '启用' : '停用' }}</el-tag></template></el-table-column>
+      <el-table-column label="失败通知" width="110"><template slot-scope="{ row }"><el-tag :type="row.notify_on_failure ? 'warning' : 'info'" size="small">{{ row.notify_on_failure ? '已开启' : '未开启' }}</el-tag></template></el-table-column>
       <el-table-column label="最近状态" width="110"><template slot-scope="{ row }"><el-tag :type="statusType(row.status)" size="small">{{ row.status }}</el-tag></template></el-table-column>
       <el-table-column prop="description" label="说明" min-width="180" show-overflow-tooltip />
       <el-table-column label="操作" width="220" fixed="right"><template slot-scope="{ row }"><el-button type="text" @click="openEdit(row)">编辑</el-button><el-button type="text" @click="run(row)">执行</el-button><el-button type="text" @click="$router.push({ path: '/tasks/logs', query: { task_id: row.id } })">日志</el-button><el-button type="text" class="danger-action" @click="remove(row)">删除</el-button></template></el-table-column>
@@ -35,6 +36,8 @@
           <el-col :span="18"><el-form-item label="任务说明"><el-input v-model="form.description" placeholder="补充任务用途或执行说明" /></el-form-item></el-col>
           <el-col :span="6"><el-form-item label="启用"><el-switch v-model="form.enabled" :active-value="1" :inactive-value="0" /></el-form-item></el-col>
         </el-row>
+        <el-form-item label="失败通知"><el-switch v-model="form.notify_on_failure" :active-value="1" :inactive-value="0" active-text="任务失败或超时时通知" /><div class="command-help">保存前会校验已配置可用的 SMTP 收件人或钉钉机器人；通知内容不包含原始错误输出。</div></el-form-item>
+        <el-form-item v-if="form.notify_on_failure" label="收件邮箱"><el-input v-model.trim="form.notify_emails" placeholder="多个邮箱用逗号分隔；留空则只发送钉钉通知" /></el-form-item>
       </el-form>
       <div slot="footer"><el-button @click="dialogVisible = false">取消</el-button><el-button type="primary" :loading="saving" @click="submit">保存</el-button></div>
     </el-dialog>
@@ -51,7 +54,7 @@ import Pagination from '@/components/Pagination'
 import { createTask, deleteTask, getTasks, runTask, updateTask } from '@/api/task'
 
 const defaultCommand = type => (type === 'python' ? 'python ${script_path}' : 'bash ${script_path}')
-const empty = () => ({ name: '', type: 'shell', cron: '', command: defaultCommand('shell'), content: '', description: '', enabled: 1 })
+const empty = () => ({ name: '', type: 'shell', cron: '', command: defaultCommand('shell'), content: '', description: '', enabled: 1, notify_on_failure: 0, notify_emails: '' })
 
 export default {
   components: { Pagination },

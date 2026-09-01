@@ -45,6 +45,19 @@ CREATE TABLE IF NOT EXISTS `user_role` (
   CONSTRAINT `fk_user_role_role` FOREIGN KEY (`role_id`) REFERENCES `role` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='用户角色关联表';
 
+CREATE TABLE IF NOT EXISTS `system_config` (
+  `id` INT NOT NULL AUTO_INCREMENT COMMENT '配置主键',
+  `config_key` VARCHAR(100) NOT NULL COMMENT '配置键',
+  `config_value` TEXT NOT NULL COMMENT '配置值，敏感项加密保存',
+  `is_secret` TINYINT NOT NULL DEFAULT 0 COMMENT '是否敏感配置：1是 0否',
+  `create_user` BIGINT DEFAULT NULL COMMENT '创建人',
+  `create_time` DATETIME DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+  `update_user` BIGINT DEFAULT NULL COMMENT '更新人',
+  `update_time` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_system_config_key` (`config_key`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='系统运行配置';
+
 CREATE TABLE IF NOT EXISTS `application` (
   `id` INT NOT NULL AUTO_INCREMENT COMMENT '应用服务主键',
   `name` VARCHAR(100) NOT NULL COMMENT '服务名称',
@@ -147,6 +160,8 @@ CREATE TABLE IF NOT EXISTS `scheduled_task` (
   `content` MEDIUMTEXT COMMENT '在线编辑的脚本正文，按 UTF-8 临时文件执行',
   `description` VARCHAR(500) NOT NULL DEFAULT '' COMMENT '任务说明',
   `enabled` TINYINT NOT NULL DEFAULT 1 COMMENT '是否启用：1是 0否',
+  `notify_on_failure` TINYINT NOT NULL DEFAULT 0 COMMENT '失败或超时时是否通知：1是 0否',
+  `notify_emails` VARCHAR(1000) NOT NULL DEFAULT '' COMMENT '失败通知收件邮箱，逗号分隔',
   `status` VARCHAR(20) NOT NULL DEFAULT 'idle' COMMENT '最近执行状态：idle、running、success、failed、timeout',
   `create_user` BIGINT DEFAULT NULL COMMENT '创建人',
   `create_time` DATETIME DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',

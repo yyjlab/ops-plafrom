@@ -5,7 +5,7 @@ import time
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import applications, audit, auth, k8s, resource, roles, task, users
+from app.api import applications, audit, auth, k8s, resource, roles, system_config, task, users
 from app.core.config import settings
 from app.core.security import decode_access_token
 from app.db.init_db import init_db
@@ -125,5 +125,5 @@ def health():
     return {"status": "ok", "service": "ops-platform"}
 
 
-for router in [auth.router, users.router, roles.router, audit.router, k8s.router, resource.router, task.router, applications.router]:
+for router in [auth.router, users.router, roles.router, system_config.router, audit.router, k8s.router, resource.router, task.router, applications.router]:
     app.include_router(router)

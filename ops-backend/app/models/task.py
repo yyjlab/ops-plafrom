@@ -16,6 +16,8 @@ class ScheduledTask(AuditColumns, Base):
     content = Column(MEDIUMTEXT, default="")
     description = Column(String(500), default="")
     enabled = Column(Integer, default=1)  # 1=启用, 0=禁用
+    notify_on_failure = Column(Integer, default=0)  # 1=失败时通知
+    notify_emails = Column(String(1000), default="")
     status = Column(String(20), default="idle")  # idle, running, success, failed, timeout
 
 

@@ -56,6 +56,7 @@ export const asyncRoutes = [
   {
     path: '/system', component: Layout, name: 'System', redirect: '/system/users', alwaysShow: true,
     meta: { title: '系统管理', icon: 'manage', roles: adminOnly }, children: [
+      { path: 'config', name: 'SystemConfig', component: () => import('@/views/system/SystemConfig'), meta: { title: '系统配置', icon: 'manage', roles: adminOnly }},
       { path: 'users', name: 'SystemUsers', component: () => import('@/views/system/Users'), meta: { title: '用户管理', icon: 'user', roles: adminOnly }},
       { path: 'roles', name: 'SystemRoles', component: () => import('@/views/system/Roles'), meta: { title: '角色管理', icon: 'tree', roles: adminOnly }},
       { path: 'operation-logs', name: 'OperationLogs', component: () => import('@/views/system/OperationLogs'), meta: { title: '操作日志', icon: 'report', roles: adminOnly }}

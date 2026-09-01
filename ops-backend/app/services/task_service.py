@@ -134,6 +134,7 @@ def _execute_task(
     output = ""
     error_msg = ""
     status = "success"
+    notification = None
     script_sha256 = hashlib.sha256(content.encode("utf-8")).hexdigest()
     script_path = ""
 
@@ -198,9 +199,23 @@ def _execute_task(
         if task:
             task.status = status
             task.update_time = end
+            if status in {"failed", "timeout"} and task.notify_on_failure:
+                notification = {
+                    "task_id": task.id,
+                    "task_name": task.name,
+                    "status": status,
+                    "trigger_type": trigger_type,
+                    "end_time": end.strftime("%Y-%m-%d %H:%M:%S"),
+                    "error_msg": error_msg,
+                    "recipients": [item.strip() for item in (task.notify_emails or "").split(",") if item.strip()],
+                }
 
         try:
             db.commit()
+            if notification:
+                from app.services.notification_service import send_task_failure_notification
+
+                threading.Thread(target=send_task_failure_notification, args=(notification,), daemon=True, name=f"task-notify-{task_id}").start()
         finally:
             if script_path and os.path.exists(script_path):
                 os.unlink(script_path)

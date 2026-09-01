@@ -1,3 +1,5 @@
+import re
+
 from pydantic import BaseModel, Field, field_validator
 
 _TASK_TYPES = {"shell", "python"}
@@ -12,6 +14,8 @@ class TaskBase(BaseModel):
     content: str = Field(min_length=1, max_length=1024 * 1024)
     description: str = Field(default="", max_length=500)
     enabled: int = 1
+    notify_on_failure: int = 0
+    notify_emails: str = Field(default="", max_length=1000)
 
     @field_validator("type")
     @classmethod
@@ -27,6 +31,14 @@ class TaskBase(BaseModel):
             raise ValueError("执行命令必须包含 ${script_path}")
         return value
 
+    @field_validator("notify_emails")
+    @classmethod
+    def validate_notify_emails(cls, value: str) -> str:
+        addresses = [item.strip() for item in re.split(r"[,;\s]+", value) if item.strip()]
+        if any(not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", item) for item in addresses):
+            raise ValueError("收件邮箱格式不正确，请用逗号分隔多个邮箱")
+        return ",".join(addresses)
+
 
 class TaskCreate(TaskBase):
     pass
@@ -40,6 +52,8 @@ class TaskUpdate(BaseModel):
     content: str | None = Field(default=None, min_length=1, max_length=1024 * 1024)
     description: str | None = Field(default=None, max_length=500)
     enabled: int | None = None
+    notify_on_failure: int | None = None
+    notify_emails: str | None = Field(default=None, max_length=1000)
 
     @field_validator("type")
     @classmethod
@@ -54,3 +68,13 @@ class TaskUpdate(BaseModel):
         if value and _SCRIPT_PATH_PLACEHOLDER not in value:
             raise ValueError("执行命令必须包含 ${script_path}")
         return value
+
+    @field_validator("notify_emails")
+    @classmethod
+    def validate_notify_emails(cls, value: str | None) -> str | None:
+        if value is None:
+            return value
+        addresses = [item.strip() for item in re.split(r"[,;\s]+", value) if item.strip()]
+        if any(not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", item) for item in addresses):
+            raise ValueError("收件邮箱格式不正确，请用逗号分隔多个邮箱")
+        return ",".join(addresses)
