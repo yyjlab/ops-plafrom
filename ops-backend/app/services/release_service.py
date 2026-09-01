@@ -197,7 +197,13 @@ def _recalculate_batch_status(db, batch: ReleaseBatch) -> None:
     all_items = db.query(ReleaseItem).filter(ReleaseItem.release_batch_id == batch.id).all()
     batch.success_count = sum(1 for item in all_items if item.status == "success")
     batch.failure_count = sum(1 for item in all_items if item.status == "failed")
-    if any(item.status in {"queued", "triggering", "triggered", "running"} for item in all_items):
+    has_active_items = any(item.status in {"queued", "triggering", "triggered", "running", "rolling"} for item in all_items)
+    if batch.status == "stopping":
+        if has_active_items:
+            return
+        batch.status = "stopped"
+        batch.finished_at = batch.finished_at or beijing_now()
+    elif has_active_items:
         batch.status = "running"
     elif batch.failure_count == 0:
         batch.status = "success"
@@ -208,6 +214,43 @@ def _recalculate_batch_status(db, batch: ReleaseBatch) -> None:
     else:
         batch.status = "failed"
         batch.finished_at = batch.finished_at or beijing_now()
+
+
+def request_prod_release_stop(db, batch: ReleaseBatch, user_id: int) -> int:
+    """Stop not-yet-started production release items without rolling back active ones."""
+    if batch.status not in {"queued", "running", "stopping"}:
+        raise ValueError("当前批次不在可停止状态")
+    queued_items = db.query(ReleaseItem).filter(ReleaseItem.release_batch_id == batch.id, ReleaseItem.status == "queued").all()
+    if not queued_items:
+        raise ValueError("没有可停止的后续服务；已开始的发布不会被自动中断")
+    stopped_at = beijing_now()
+    for item in queued_items:
+        item.status = "stopped"
+        item.response_message = "已停止后续下发"
+        item.finished_at = stopped_at
+        item.update_user = user_id
+    batch.status = "stopping"
+    batch.update_user = user_id
+    _write_log(db, batch, f"已请求停止后续下发，共停止 {len(queued_items)} 个尚未开始的服务")
+    return len(queued_items)
+
+
+def _prod_stop_requested(db, batch: ReleaseBatch) -> bool:
+    # Callers commit their item changes before polling. End the read transaction so
+    # MySQL does not keep serving an older repeatable-read snapshot.
+    db.commit()
+    db.refresh(batch)
+    return batch.status == "stopping"
+
+
+def _wait_prod_interval_or_stop(db, batch: ReleaseBatch, interval_seconds: int) -> bool:
+    """Wait in short slices so a stop request takes effect promptly."""
+    deadline = time.monotonic() + interval_seconds
+    while time.monotonic() < deadline:
+        if _prod_stop_requested(db, batch):
+            return True
+        time.sleep(min(1, max(0, deadline - time.monotonic())))
+    return _prod_stop_requested(db, batch)
 
 
 def _jenkins_settings_for_batch(batch: ReleaseBatch) -> tuple[str, str, str, int, bool]:
@@ -614,11 +657,22 @@ def _run_prod_release(batch_id: int) -> None:
         batch = db.query(ReleaseBatch).filter(ReleaseBatch.id == batch_id).first()
         if not batch:
             return
+        if batch.status == "stopping":
+            _recalculate_batch_status(db, batch)
+            db.commit()
+            return
+        if batch.status != "queued":
+            return
         batch.status, batch.started_at = "running", beijing_now()
         _write_log(db, batch, f"开始生产{batch.release_type}发布，共 {batch.total_count} 个服务，间隔 {batch.interval_seconds} 秒")
         db.commit()
         items = db.query(ReleaseItem).filter(ReleaseItem.release_batch_id == batch.id).order_by(ReleaseItem.sequence.asc()).all()
+        pending_rollouts = []
         for index, item in enumerate(items):
+            if _prod_stop_requested(db, batch):
+                _write_log(db, batch, "停止请求已生效，不再下发后续服务")
+                db.commit()
+                break
             item.status = "triggering"
             _write_log(db, batch, "开始处理发布项", item=item)
             db.commit()
@@ -663,14 +717,10 @@ def _run_prod_release(batch_id: int) -> None:
                         _write_log(db, batch, f"已备份镜像 {previous_image}，目标镜像 {target_image}", item=item)
                         db.commit()
                         _update_prod_image(apps, item.job_name, container_name, target_image)
-                        item.rollout_status = "rolling"
-                        _write_log(db, batch, "Deployment 镜像已更新，等待滚动发布完成", item=item)
+                        item.status, item.rollout_status = "rolling", "rolling"
+                        _write_log(db, batch, "Deployment 镜像已更新，继续按间隔下发后续服务；全部下发后统一检查滚动发布结果", item=item)
                         db.commit()
-                        _wait_prod_rollout(apps, item.job_name)
-                        item.rollout_status, item.status, item.response_message = "success", "success", "Kubernetes 滚动发布完成"
-                        item.triggered_at = item.finished_at = beijing_now()
-                        batch.success_count += 1
-                        _write_log(db, batch, "Kubernetes 滚动发布完成", item=item)
+                        pending_rollouts.append(item)
             except Exception as exc:
                 logger.exception("Production release batch=%s job=%s failed", batch.id, item.job_name)
                 item.status, item.rollout_status, item.response_message, item.finished_at = "failed", "failed", str(exc)[:4000], beijing_now()
@@ -681,7 +731,32 @@ def _run_prod_release(batch_id: int) -> None:
                     k8s_service.close()
             db.commit()
             if index < len(items) - 1 and batch.interval_seconds:
-                time.sleep(batch.interval_seconds)
+                if _wait_prod_interval_or_stop(db, batch, batch.interval_seconds):
+                    _write_log(db, batch, "停止请求已生效，不再下发后续服务")
+                    db.commit()
+                    break
+
+        if pending_rollouts:
+            _write_log(db, batch, f"镜像下发阶段完成，开始检查 {len(pending_rollouts)} 个 Kubernetes 服务的滚动发布结果")
+            db.commit()
+        for item in pending_rollouts:
+            k8s_service = None
+            try:
+                k8s_service, apps, _, _, _ = _read_prod_deployment(item.job_name)
+                _wait_prod_rollout(apps, item.job_name)
+                item.rollout_status, item.status, item.response_message = "success", "success", "Kubernetes 滚动发布完成"
+                item.triggered_at = item.finished_at = beijing_now()
+                batch.success_count += 1
+                _write_log(db, batch, "Kubernetes 滚动发布完成", item=item)
+            except Exception as exc:
+                logger.exception("Production rollout check batch=%s job=%s failed", batch.id, item.job_name)
+                item.status, item.rollout_status, item.response_message, item.finished_at = "failed", "failed", str(exc)[:4000], beijing_now()
+                batch.failure_count += 1
+                _write_log(db, batch, f"滚动发布失败：{exc}", "ERROR", item)
+            finally:
+                if k8s_service:
+                    k8s_service.close()
+            db.commit()
         _recalculate_batch_status(db, batch)
         if batch.status == "running":
             batch.status = "running"

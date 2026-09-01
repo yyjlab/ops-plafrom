@@ -9,6 +9,31 @@ from app.services.k8s_service import K8sService
 class ReleaseStatusService:
     """Aggregate daily backend releases and query their current Kubernetes health."""
 
+    def get_backend_pod_details(self, environment: str, service_name: str, expected_image: str = "") -> dict:
+        service = K8sService(environment)
+        try:
+            health = service.get_deployment_health(deployment_name=service_name, expected_image=expected_image)
+        except Exception as exc:
+            health = {
+                "namespace": "default",
+                "container_name": "",
+                "current_image": "",
+                "desired_replicas": 0,
+                "updated_replicas": 0,
+                "available_replicas": 0,
+                "ready_pods": 0,
+                "pod_count": 0,
+                "restart_count": 0,
+                "health_status": "query_failed",
+                "health_label": "查询失败",
+                "health_type": "danger",
+                "health_detail": str(exc),
+                "pods": [],
+            }
+        finally:
+            service.close()
+        return {"service_name": service_name, "environment": environment, "check_time": format_datetime(beijing_now()), **health}
+
     def list_backend_status(
         self,
         page: int,
@@ -78,6 +103,7 @@ class ReleaseStatusService:
                     "service_name": item.job_name,
                     "environment": batch.environment,
                     "batch_id": batch.id,
+                    "batch_no": batch.batch_no or str(batch.id),
                     "release_count": record["release_count"],
                     "published_time": format_datetime(batch.create_time),
                     "target_image": item.target_image or "",

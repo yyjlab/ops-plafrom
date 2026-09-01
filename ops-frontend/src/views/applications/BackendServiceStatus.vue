@@ -11,7 +11,7 @@
     <el-table v-loading="loading" :data="items" class="data-table" empty-text="所选日期范围内暂无后端发布服务">
       <el-table-column prop="service_name" label="服务名称" min-width="190" show-overflow-tooltip />
       <el-table-column label="环境" min-width="95" align="center"><template slot-scope="{ row }"><el-tag size="mini" :type="row.environment === 'prod' ? 'danger' : 'primary'">{{ row.environment === 'prod' ? '生产' : '预发' }}</el-tag></template></el-table-column>
-      <el-table-column prop="batch_id" label="最近批次" min-width="100" align="center" />
+      <el-table-column prop="batch_no" label="最近批次" min-width="140" align="center" />
       <el-table-column prop="release_count" label="发布次数" min-width="100" align="center" />
       <el-table-column prop="published_time" label="最后发布时间" min-width="175" align="center" />
       <el-table-column label="当前镜像" min-width="260"><template slot-scope="{ row }"><div v-if="row.current_image" class="image-cell"><el-tooltip :content="row.current_image" placement="top-start"><span class="image-value">{{ row.current_image }}</span></el-tooltip><el-tooltip content="复制完整镜像地址" placement="top"><el-button class="copy-image-button" type="text" icon="el-icon-document-copy" @click="copyImage(row.current_image)" /></el-tooltip></div><span v-else>-</span></template></el-table-column>
@@ -23,13 +23,13 @@
       <el-table-column label="操作" width="95" fixed="right" align="center"><template slot-scope="{ row }"><el-button type="text" @click="showPods(row)">Pod 明细</el-button></template></el-table-column>
     </el-table>
     <pagination v-show="total" :total="total" :page.sync="query.page" :limit.sync="query.limit" @pagination="load" />
-    <el-dialog :title="`${selected.service_name || ''} - Pod 明细`" :visible.sync="podVisible" width="940px" append-to-body><div class="pod-summary">{{ selected.environment === 'prod' ? '生产环境' : '预发环境' }} · {{ selected.health_label || '-' }} · {{ selected.health_detail || '-' }}</div><el-table :data="selected.pods || []" max-height="420" class="data-table compact-table" empty-text="暂无匹配 Pod"><el-table-column prop="name" label="Pod 名称" min-width="260" show-overflow-tooltip /><el-table-column label="就绪" width="90" align="center"><template slot-scope="{ row }"><el-tag size="mini" :type="row.ready ? 'success' : 'warning'">{{ row.ready ? 'Ready' : 'NotReady' }}</el-tag></template></el-table-column><el-table-column prop="phase" label="状态" width="100" align="center" /><el-table-column prop="restart_count" label="重启次数" width="100" align="center" /><el-table-column prop="image" label="镜像" min-width="220" show-overflow-tooltip /><el-table-column label="原因" min-width="160" show-overflow-tooltip><template slot-scope="{ row }">{{ row.reason || '-' }}</template></el-table-column></el-table><div slot="footer"><el-button @click="podVisible = false">关闭</el-button></div></el-dialog>
+    <el-dialog :title="`${selected.service_name || ''} - Pod 明细`" :visible.sync="podVisible" width="940px" append-to-body><div class="pod-summary"><span>{{ selected.environment === 'prod' ? '生产环境' : '预发环境' }} · {{ selected.health_label || '-' }} · {{ selected.health_detail || '-' }}</span><el-button size="mini" icon="el-icon-refresh" :loading="podLoading" @click="refreshPods">刷新</el-button></div><el-table v-loading="podLoading" :data="selected.pods || []" max-height="420" class="data-table compact-table" empty-text="暂无匹配 Pod"><el-table-column prop="name" label="Pod 名称" min-width="260" show-overflow-tooltip /><el-table-column label="就绪" width="90" align="center"><template slot-scope="{ row }"><el-tag size="mini" :type="row.ready ? 'success' : 'warning'">{{ row.ready ? 'Ready' : 'NotReady' }}</el-tag></template></el-table-column><el-table-column prop="phase" label="状态" width="100" align="center" /><el-table-column prop="restart_count" label="重启次数" width="100" align="center" /><el-table-column prop="image" label="镜像" min-width="220" show-overflow-tooltip /><el-table-column label="原因" min-width="160" show-overflow-tooltip><template slot-scope="{ row }">{{ row.reason || '-' }}</template></el-table-column></el-table><div slot="footer"><el-button @click="podVisible = false">关闭</el-button></div></el-dialog>
   </div>
 </template>
 
 <script>
 import Pagination from '@/components/Pagination'
-import { getBackendServiceStatus } from '@/api/release'
+import { getBackendServicePods, getBackendServiceStatus } from '@/api/release'
 
 const today = () => {
   const value = new Date()
@@ -48,6 +48,7 @@ export default {
       summary: { healthy: 0, deploying: 0, abnormal: 0, other: 0 },
       refreshTimer: null,
       podVisible: false,
+      podLoading: false,
       selected: {},
       query: { page: 1, limit: 20, date_range: [today(), today()], environment: 'pre', keyword: '' }
     }
@@ -82,11 +83,21 @@ export default {
       document.body.removeChild(input)
       this.$message[copied ? 'success' : 'error'](copied ? '镜像地址已复制' : '复制失败，请手工复制')
     },
-    showPods(row) { this.selected = row; this.podVisible = true }
+    showPods(row) { this.selected = row; this.podVisible = true },
+    refreshPods() {
+      if (!this.selected.service_name || !this.selected.environment) return
+      this.podLoading = true
+      getBackendServicePods({ environment: this.selected.environment, service_name: this.selected.service_name, expected_image: this.selected.target_image || '' }).then(res => {
+        const refreshed = res.data || {}
+        this.selected = { ...this.selected, ...refreshed }
+        const index = this.items.findIndex(item => item.environment === refreshed.environment && item.service_name === refreshed.service_name)
+        if (index >= 0) this.$set(this.items, index, { ...this.items[index], ...refreshed })
+      }).finally(() => { this.podLoading = false })
+    }
   }
 }
 </script>
 
 <style scoped>
-.status-toolbar ::v-deep .el-date-editor { width: 260px; }.summary-strip { align-items: center; border-bottom: 1px solid #e7edf5; color: #66758c; display: flex; gap: 28px; margin: 0 0 16px; padding: 0 0 14px; }.summary-strip b { color: #253858; font-size: 18px; margin-left: 4px; }.summary-success b { color: #52a63a; }.summary-danger b { color: #e05252; }.summary-pending b { color: #d68a25; }.pod-summary { color: #66758c; margin-bottom: 14px; }.image-cell { align-items: center; display: flex; gap: 4px; min-width: 0; }.image-value { cursor: default; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }.copy-image-button { flex: 0 0 auto; padding: 0; }@media (max-width: 900px) { .summary-strip { flex-wrap: wrap; gap: 10px 20px; } }
+.status-toolbar ::v-deep .el-date-editor { width: 260px; }.summary-strip { align-items: center; border-bottom: 1px solid #e7edf5; color: #66758c; display: flex; gap: 28px; margin: 0 0 16px; padding: 0 0 14px; }.summary-strip b { color: #253858; font-size: 18px; margin-left: 4px; }.summary-success b { color: #52a63a; }.summary-danger b { color: #e05252; }.summary-pending b { color: #d68a25; }.pod-summary { align-items: center; color: #66758c; display: flex; justify-content: space-between; margin-bottom: 14px; }.image-cell { align-items: center; display: flex; gap: 4px; min-width: 0; }.image-value { cursor: default; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }.copy-image-button { flex: 0 0 auto; padding: 0; }@media (max-width: 900px) { .summary-strip { flex-wrap: wrap; gap: 10px 20px; } }
 </style>

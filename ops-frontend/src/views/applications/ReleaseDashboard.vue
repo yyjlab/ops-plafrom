@@ -8,7 +8,7 @@
       <el-input v-model="query.keyword" clearable placeholder="服务名称" @keyup.enter.native="search" />
       <el-button type="primary" icon="el-icon-search" @click="search">查询</el-button>
     </div>
-    <div class="summary-strip"><span>最新发布服务 <b>{{ total }}</b></span><span class="summary-success">已完成 <b>{{ summary.completed }}</b></span><span class="summary-danger">失败 <b>{{ summary.failed }}</b></span><span class="summary-pending">执行中/已触发 <b>{{ summary.processing }}</b></span></div>
+    <div class="summary-strip"><span>最新发布服务 <b>{{ total }}</b></span><span class="summary-success">已完成 <b>{{ summary.completed }}</b></span><span class="summary-danger">失败 <b>{{ summary.failed }}</b></span><span class="summary-pending">执行中/已触发 <b>{{ summary.processing }}</b></span><span>已停止 <b>{{ summary.stopped }}</b></span></div>
     <el-table v-loading="loading" :data="items" class="data-table" empty-text="所选日期范围内暂无发布记录">
       <el-table-column prop="service_name" label="服务名称" min-width="260" show-overflow-tooltip />
       <el-table-column label="环境" min-width="120" align="center"><template slot-scope="{ row }"><el-tag size="mini" :type="row.environment === 'prod' ? 'danger' : 'primary'">{{ row.environment === 'prod' ? '生产' : '预发' }}</el-tag></template></el-table-column>
@@ -40,7 +40,7 @@ export default {
       loading: false,
       items: [],
       total: 0,
-      summary: { completed: 0, failed: 0, processing: 0 },
+      summary: { completed: 0, failed: 0, processing: 0, stopped: 0 },
       query: { page: 1, limit: 20, date_range: [today(), today()], environment: '', release_type: '', keyword: '' }
     }
   },
@@ -52,7 +52,7 @@ export default {
       getReleaseDashboard({ page: this.query.page, page_size: this.query.limit, start_date: startDate, end_date: endDate, environment: this.query.environment, release_type: this.query.release_type, keyword: this.query.keyword }).then(res => {
         this.items = res.data.items || []
         this.total = res.data.total || 0
-        this.summary = res.data.summary || { completed: 0, failed: 0, processing: 0 }
+        this.summary = res.data.summary || { completed: 0, failed: 0, processing: 0, stopped: 0 }
       }).finally(() => { this.loading = false })
     },
     search() { this.query.page = 1; this.load() }

@@ -11,7 +11,7 @@ from app.core.timezone import beijing_now, format_datetime
 from app.models.application import Application, ReleaseBatch, ReleaseItem, ReleaseLog
 from app.schemas.application import ApplicationServiceCreate, ApplicationServiceUpdate, PreReleaseCreate
 from app.schemas.common import ApiResponse
-from app.services.release_service import default_interval, get_jenkins_console_tail, parse_jobs, precheck_release, refresh_jenkins_statuses, start_pre_release, start_prod_release, validate_pre_jenkins_settings, validate_prod_release_settings
+from app.services.release_service import default_interval, get_jenkins_console_tail, parse_jobs, precheck_release, refresh_jenkins_statuses, request_prod_release_stop, start_pre_release, start_prod_release, validate_pre_jenkins_settings, validate_prod_release_settings
 from app.services.release_status_service import ReleaseStatusService
 
 router = APIRouter(prefix="/api/v1", tags=["应用发布"])
@@ -36,8 +36,10 @@ def _release_result(status: str) -> tuple[str, str]:
         "triggering": ("处理中", "warning"),
         "triggered": ("已触发", "success"),
         "running": ("构建中", "warning"),
+        "rolling": ("滚动中", "warning"),
         "success": ("发布完成", "success"),
         "failed": ("失败", "danger"),
+        "stopped": ("已停止", "info"),
     }
     return labels.get(status, (status or "未知", "info"))
 
@@ -257,12 +259,13 @@ def release_dashboard(
     summary = query.with_entities(
         func.sum(case((ReleaseItem.status == "success", 1), else_=0)),
         func.sum(case((ReleaseItem.status == "failed", 1), else_=0)),
-        func.sum(case((ReleaseItem.status.in_(["queued", "triggering", "triggered", "running"]), 1), else_=0)),
+        func.sum(case((ReleaseItem.status.in_(["queued", "triggering", "triggered", "running", "rolling"]), 1), else_=0)),
+        func.sum(case((ReleaseItem.status == "stopped", 1), else_=0)),
     ).one()
     records = query.order_by(published_time.desc(), ReleaseItem.id.desc()).offset((page - 1) * page_size).limit(page_size).all()
     return ApiResponse.ok(data={
         "total": total,
-        "summary": {"completed": int(summary[0] or 0), "failed": int(summary[1] or 0), "processing": int(summary[2] or 0)},
+        "summary": {"completed": int(summary[0] or 0), "failed": int(summary[1] or 0), "processing": int(summary[2] or 0), "stopped": int(summary[3] or 0)},
         "items": [
             {
                 "id": item.id,
@@ -302,6 +305,16 @@ def backend_service_status(
     ))
 
 
+@router.get("/backend-service-status/pods")
+def backend_service_pods(
+    environment: str = Query(..., pattern="^(pre|prod)$"),
+    service_name: str = Query(..., min_length=1, max_length=200),
+    expected_image: str = Query("", max_length=1000),
+    _=Depends(require_system_admin),
+):
+    return ApiResponse.ok(data=ReleaseStatusService().get_backend_pod_details(environment=environment, service_name=service_name, expected_image=expected_image))
+
+
 @router.get("/prod-releases")
 def list_prod_releases(page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100), db: Session = Depends(get_db), _=Depends(require_system_admin)):
     query = db.query(ReleaseBatch).filter(ReleaseBatch.environment == "prod")
@@ -321,6 +334,20 @@ def get_prod_release(batch_id: int, db: Session = Depends(get_db), _=Depends(req
     if not batch:
         return ApiResponse.error("发布批次不存在")
     return ApiResponse.ok(data=_batch_dict(batch, include_items=True, db=db))
+
+
+@router.post("/prod-releases/{batch_id}/stop")
+def stop_prod_release(batch_id: int, db: Session = Depends(get_db), current_user=Depends(require_system_admin)):
+    batch = db.query(ReleaseBatch).filter(ReleaseBatch.id == batch_id, ReleaseBatch.environment == "prod").first()
+    if not batch:
+        return ApiResponse.error("发布批次不存在")
+    try:
+        stopped_count = request_prod_release_stop(db, batch, current_user.id)
+    except ValueError as exc:
+        return ApiResponse.error(str(exc))
+    db.commit()
+    db.refresh(batch)
+    return ApiResponse.ok(data=_batch_dict(batch, include_items=True, db=db), msg=f"已停止 {stopped_count} 个后续服务的下发")
 
 
 @router.post("/prod-releases/precheck")
