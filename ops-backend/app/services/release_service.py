@@ -7,6 +7,7 @@ import re
 import ssl
 import threading
 import time
+from datetime import datetime
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urljoin
 from urllib.request import HTTPSHandler, Request, build_opener
@@ -111,6 +112,16 @@ def _jenkins_job_endpoint(base_url: str, job_name: str) -> str:
     return f"{base_url.rstrip('/')}/job/{_job_path(job_name)}/buildWithParameters"
 
 
+def _jenkins_job_builds_endpoint(base_url: str, job_name: str) -> str:
+    tree = "builds[number,url,queueId,building,result,timestamp,duration]{0,30}"
+    return f"{base_url.rstrip('/')}/job/{_job_path(job_name)}/api/json?tree={quote(tree, safe='[]=,')}"
+
+
+def _extract_queue_id(jenkins_url: str) -> int | None:
+    match = re.search(r"/queue/item/(\d+)/?", jenkins_url)
+    return int(match.group(1)) if match else None
+
+
 def _trigger_jenkins_job(
     base_url: str,
     username: str,
@@ -205,6 +216,42 @@ def _build_status_message(build: dict) -> tuple[str, str]:
     return "triggered", f"{prefix} 已创建，等待 Jenkins 返回结果{f'：{url}' if url else ''}"
 
 
+def _find_build_by_queue_id(base_url: str, username: str, password: str, timeout: int, verify_tls: bool, job_name: str, queue_id: int | None) -> tuple[int, dict, str]:
+    if queue_id is None:
+        return 0, {}, ""
+    status_code, job_data, message = _jenkins_json(_jenkins_job_builds_endpoint(base_url, job_name), base_url, username, password, timeout, verify_tls)
+    if status_code != 200:
+        return status_code, {}, message
+    for build in job_data.get("builds") or []:
+        if build.get("queueId") == queue_id:
+            return 200, build, ""
+    return 0, {}, ""
+
+
+def _build_matches_release(build: dict, branch: str, triggered_at) -> bool:
+    if triggered_at and build.get("timestamp"):
+        build_time = datetime.fromtimestamp(build["timestamp"] / 1000)
+        if abs((build_time - triggered_at).total_seconds()) > 10 * 60:
+            return False
+    for action in build.get("actions") or []:
+        for parameter in action.get("parameters") or []:
+            if parameter.get("name") == "branch" and parameter.get("value") == branch:
+                return True
+    return not branch
+
+
+def _find_recent_matching_build(base_url: str, username: str, password: str, timeout: int, verify_tls: bool, item: ReleaseItem, batch: ReleaseBatch) -> tuple[int, dict, str]:
+    tree = "builds[number,url,queueId,building,result,timestamp,duration,actions[parameters[name,value]]]{0,10}"
+    url = f"{base_url.rstrip('/')}/job/{_job_path(item.job_name)}/api/json?tree={quote(tree, safe='[]=,')}"
+    status_code, job_data, message = _jenkins_json(url, base_url, username, password, timeout, verify_tls)
+    if status_code != 200:
+        return status_code, {}, message
+    for build in job_data.get("builds") or []:
+        if _build_matches_release(build, batch.branch, item.triggered_at):
+            return 200, build, ""
+    return 0, {}, ""
+
+
 def refresh_jenkins_statuses(db, batch: ReleaseBatch) -> None:
     base_url, username, password, timeout, verify_tls = _jenkins_settings_for_batch(batch)
     if not base_url or not username or not password:
@@ -217,17 +264,53 @@ def refresh_jenkins_statuses(db, batch: ReleaseBatch) -> None:
         jenkins_url = item.jenkins_queue_url.rstrip("/")
         build_url = jenkins_url
         if "/queue/" in jenkins_url:
+            queue_id = _extract_queue_id(jenkins_url)
             queue_api_url = f"{jenkins_url}/api/json"
             status_code, queue_data, message = _jenkins_json(queue_api_url, base_url, username, password, timeout, verify_tls)
             if status_code != 200:
-                if message and message[:4000] != item.response_message:
-                    item.response_message = message[:4000]
-                    _write_log(db, batch, f"查询 Jenkins 队列状态失败，HTTP {status_code or '请求异常'}：{message}", "ERROR", item)
+                fallback_status, fallback_build, fallback_message = _find_build_by_queue_id(base_url, username, password, timeout, verify_tls, item.job_name, queue_id)
+                if not fallback_build:
+                    fallback_status, fallback_build, fallback_message = _find_recent_matching_build(base_url, username, password, timeout, verify_tls, item, batch)
+                if fallback_status == 200 and fallback_build:
+                    build_url = fallback_build.get("url")
+                    if build_url and item.jenkins_queue_url != build_url:
+                        item.jenkins_queue_url = build_url
+                        changed = True
+                    new_status, new_message = _build_status_message(fallback_build)
+                    if item.status != new_status or item.response_message != new_message:
+                        item.status = new_status
+                        item.response_message = new_message[:4000]
+                        if new_status in {"success", "failed"}:
+                            item.finished_at = beijing_now()
+                        _write_log(db, batch, new_message, "ERROR" if new_status == "failed" else "INFO", item)
+                        changed = True
+                    continue
+                final_message = fallback_message or message
+                if final_message and final_message[:4000] != item.response_message:
+                    item.response_message = final_message[:4000]
+                    _write_log(db, batch, f"查询 Jenkins 队列状态失败，HTTP {status_code or '请求异常'}：{final_message}", "ERROR", item)
                     changed = True
                 continue
             executable = queue_data.get("executable") or {}
             build_url = executable.get("url")
             if not build_url:
+                fallback_status, fallback_build, _ = _find_build_by_queue_id(base_url, username, password, timeout, verify_tls, item.job_name, queue_id)
+                if not fallback_build:
+                    fallback_status, fallback_build, _ = _find_recent_matching_build(base_url, username, password, timeout, verify_tls, item, batch)
+                if fallback_status == 200 and fallback_build:
+                    build_url = fallback_build.get("url")
+                    if build_url and item.jenkins_queue_url != build_url:
+                        item.jenkins_queue_url = build_url
+                        changed = True
+                    new_status, new_message = _build_status_message(fallback_build)
+                    if item.status != new_status or item.response_message != new_message:
+                        item.status = new_status
+                        item.response_message = new_message[:4000]
+                        if new_status in {"success", "failed"}:
+                            item.finished_at = beijing_now()
+                        _write_log(db, batch, new_message, "ERROR" if new_status == "failed" else "INFO", item)
+                        changed = True
+                    continue
                 new_message = "Jenkins 已进入队列，等待分配构建编号"
                 if item.response_message != new_message:
                     item.response_message = new_message
