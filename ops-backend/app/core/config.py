@@ -73,6 +73,8 @@ class Settings(BaseSettings):
     huawei_idle_sync_enabled: bool = True
     huawei_idle_threshold_percent: float = 30
     huawei_idle_sync_interval_days: int = 3
+    operation_log_retention_days: int = 31
+    operation_log_cleanup_enabled: bool = True
 
     model_config = SettingsConfigDict(
         # Resolve from the backend project, not the shell working directory.

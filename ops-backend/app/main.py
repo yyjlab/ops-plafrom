@@ -12,7 +12,7 @@ from app.db.init_db import init_db
 from app.db.session import SessionLocal
 from app.models.audit import OperationLog
 from app.models.user import User
-from app.services import resource_scheduler, task_service
+from app.services import audit_scheduler, resource_scheduler, task_service
 
 logger = logging.getLogger(__name__)
 
@@ -36,9 +36,11 @@ async def lifespan(_: FastAPI):
     init_db()
     task_service.start_scheduler()
     resource_scheduler.start_scheduler()
+    audit_scheduler.start_scheduler()
     yield
     task_service.stop_scheduler()
     resource_scheduler.stop_scheduler()
+    audit_scheduler.stop_scheduler()
 
 
 app = FastAPI(title="运维平台 API", version="3.0.0", docs_url="/docs" if settings.app_env == "dev" else None, redoc_url=None, lifespan=lifespan)
