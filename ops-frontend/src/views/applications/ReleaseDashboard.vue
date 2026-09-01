@@ -8,7 +8,7 @@
       <el-input v-model="query.keyword" clearable placeholder="服务名称" @keyup.enter.native="search" />
       <el-button type="primary" icon="el-icon-search" @click="search">查询</el-button>
     </div>
-    <div class="summary-strip"><span>发布服务 <b>{{ total }}</b></span><span class="summary-success">已完成/已触发 <b>{{ summary.completed }}</b></span><span class="summary-danger">失败 <b>{{ summary.failed }}</b></span><span class="summary-pending">执行中 <b>{{ summary.processing }}</b></span></div>
+    <div class="summary-strip"><span>发布服务 <b>{{ total }}</b></span><span class="summary-success">已完成 <b>{{ summary.completed }}</b></span><span class="summary-danger">失败 <b>{{ summary.failed }}</b></span><span class="summary-pending">执行中/已触发 <b>{{ summary.processing }}</b></span></div>
     <el-table v-loading="loading" :data="items" class="data-table" empty-text="所选日期范围内暂无发布记录">
       <el-table-column prop="service_name" label="服务名称" min-width="260" show-overflow-tooltip />
       <el-table-column label="环境" min-width="120" align="center"><template slot-scope="{ row }"><el-tag size="mini" :type="row.environment === 'prod' ? 'danger' : 'primary'">{{ row.environment === 'prod' ? '生产' : '预发' }}</el-tag></template></el-table-column>

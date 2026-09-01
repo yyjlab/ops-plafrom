@@ -16,7 +16,7 @@
       </el-form>
     </section>
     <section class="history-section">
-      <div class="section-heading"><h3>发布记录</h3><span>滚动发布中的批次每 10 秒自动刷新</span></div>
+      <div class="section-heading"><h3>发布记录</h3><span>滚动发布中的批次每 30 秒自动刷新</span></div>
       <el-table v-loading="loading" :data="items" class="data-table" empty-text="暂无发布记录">
         <el-table-column prop="id" label="批次" width="90" /><el-table-column label="类型" width="130"><template slot-scope="{ row }"><el-tag size="mini" :type="row.release_type === 'frontend' ? 'primary' : 'danger'">{{ typeLabel(row.release_type) }}</el-tag></template></el-table-column><el-table-column prop="branch" label="分支" min-width="150" show-overflow-tooltip /><el-table-column label="服务" width="160"><template slot-scope="{ row }">{{ row.total_count }} 个 / 成功 {{ row.success_count }} / 失败 {{ row.failure_count }}</template></el-table-column><el-table-column label="状态" width="110"><template slot-scope="{ row }"><el-tag size="mini" :type="statusType(row.status)">{{ statusLabel(row.status) }}</el-tag></template></el-table-column><el-table-column prop="triggered_name" label="发布人" width="110" /><el-table-column prop="create_time" label="创建时间" width="175" /><el-table-column label="详情" width="90" fixed="right"><template slot-scope="{ row }"><el-button type="text" @click="showDetail(row)">日志</el-button></template></el-table-column>
       </el-table>
@@ -29,11 +29,11 @@
 
 <script>
 import Pagination from '@/components/Pagination'
-import { createProdRelease, getProdRelease, getProdReleaseDefaults, getProdReleases } from '@/api/release'
+import { createProdRelease, getProdRelease, getProdReleaseDefaults, getProdReleases, refreshProdReleaseJenkinsStatus } from '@/api/release'
 
 export default {
   components: { Pagination },
-  data() { return { loading: false, submitting: false, helpVisible: false, detailVisible: false, detailLoading: false, items: [], total: 0, refreshTimer: null, detailRefreshTimer: null, defaults: { frontend_interval_seconds: 60, backend_interval_seconds: 60, namespace: 'default' }, query: { page: 1, limit: 20 }, form: { release_type: 'frontend', branch: 'origin/master', interval_seconds: 60, jobs_content: '' }, detail: {}} },
+  data() { return { loading: false, submitting: false, helpVisible: false, detailVisible: false, detailLoading: false, detailAutoRefreshStopped: false, items: [], total: 0, refreshTimer: null, detailRefreshTimer: null, detailRefreshStartedAt: 0, defaults: { frontend_interval_seconds: 60, backend_interval_seconds: 60, namespace: 'default' }, query: { page: 1, limit: 20 }, form: { release_type: 'frontend', branch: 'origin/master', interval_seconds: 60, jobs_content: '' }, detail: {}} },
   computed: {
     parsedJobs() { return [...new Set(this.form.jobs_content.split(/\r?\n/).map(item => item.trim()).filter(item => item && !item.startsWith('#')))] },
     duplicateCount() { const raw = this.form.jobs_content.split(/\r?\n/).map(item => item.trim()).filter(item => item && !item.startsWith('#')); return raw.length - this.parsedJobs.length },
@@ -44,18 +44,18 @@ export default {
   methods: {
     loadDefaults() { getProdReleaseDefaults().then(res => { this.defaults = res.data; this.form.branch = res.data.branch; this.changeReleaseType(this.form.release_type) }) },
     load() { this.loading = true; getProdReleases({ page: this.query.page, page_size: this.query.limit }).then(res => { this.items = res.data.items || []; this.total = res.data.total || 0; this.scheduleRefresh() }).finally(() => { this.loading = false }) },
-    scheduleRefresh() { clearTimeout(this.refreshTimer); if (this.items.some(item => ['queued', 'running'].includes(item.status))) this.refreshTimer = setTimeout(this.load, 10000) },
+    scheduleRefresh() { clearTimeout(this.refreshTimer); if (this.items.some(item => ['queued', 'running'].includes(item.status))) this.refreshTimer = setTimeout(this.load, 30000) },
     changeReleaseType(type) { this.form.interval_seconds = type === 'frontend' ? this.defaults.frontend_interval_seconds : this.defaults.backend_interval_seconds },
     submit() { if (!this.parsedJobs.length) return this.$message.warning('请至少输入一个服务'); this.$confirm(`确认按顺序发布 ${this.parsedJobs.length} 个${this.typeLabel(this.form.release_type)}服务到生产环境？`, '生产发布确认', { type: 'warning' }).then(() => { this.submitting = true; return createProdRelease(this.form) }).then(() => { this.$message.success('生产发布批次已创建'); this.form.jobs_content = ''; this.load() }).catch(() => {}).finally(() => { this.submitting = false }) },
-    showDetail(row) { this.detail = { id: row.id }; this.detailVisible = true; this.refreshDetail() },
-    refreshDetail() { if (!this.detail.id) return; this.detailLoading = true; getProdRelease(this.detail.id).then(res => { this.detail = res.data || {}; this.scheduleDetailRefresh() }).finally(() => { this.detailLoading = false }) },
-    scheduleDetailRefresh() { this.stopDetailRefresh(); if (this.detailVisible && ['queued', 'running'].includes(this.detail.status)) this.detailRefreshTimer = setTimeout(this.refreshDetail, 10000) },
-    stopDetailRefresh() { clearTimeout(this.detailRefreshTimer); this.detailRefreshTimer = null },
+    showDetail(row) { this.detail = { id: row.id }; this.detailAutoRefreshStopped = false; this.detailRefreshStartedAt = Date.now(); this.detailVisible = true; this.refreshDetail() },
+    refreshDetail() { if (!this.detail.id) return; this.detailLoading = true; refreshProdReleaseJenkinsStatus(this.detail.id).then(res => { this.detail = res.data || {}; this.load(); this.scheduleDetailRefresh() }).catch(() => getProdRelease(this.detail.id).then(res => { this.detail = res.data || {}; this.scheduleDetailRefresh() })).finally(() => { this.detailLoading = false }) },
+    scheduleDetailRefresh() { clearTimeout(this.detailRefreshTimer); this.detailRefreshTimer = null; if (Date.now() - this.detailRefreshStartedAt > 30 * 60 * 1000) { if (!this.detailAutoRefreshStopped) { this.detailAutoRefreshStopped = true; this.$message.info('已停止自动刷新，可手工刷新查看最新状态') } return } if (this.detailVisible && (['queued', 'running'].includes(this.detail.status) || (this.detail.items || []).some(item => ['queued', 'triggering', 'triggered', 'running'].includes(item.status)))) this.detailRefreshTimer = setTimeout(this.refreshDetail, 30000) },
+    stopDetailRefresh() { clearTimeout(this.detailRefreshTimer); this.detailRefreshTimer = null; this.detailRefreshStartedAt = 0 },
     typeLabel(value) { return value === 'frontend' ? '前端' : '后端镜像' },
     statusLabel(value) { return ({ queued: '等待执行', running: '执行中', success: '发布完成', partial: '部分失败', failed: '发布失败' })[value] || value },
     statusType(value) { return ({ queued: 'info', running: 'warning', success: 'success', partial: 'warning', failed: 'danger' })[value] || 'info' },
-    itemStatusLabel(value) { return ({ queued: '等待', triggering: '处理中', triggered: '已触发', success: '已完成', failed: '失败' })[value] || value },
-    itemStatusType(value) { return ({ queued: 'info', triggering: 'warning', triggered: 'success', success: 'success', failed: 'danger' })[value] || 'info' }
+    itemStatusLabel(value) { return ({ queued: '等待', triggering: '处理中', triggered: '已触发', running: '构建中', success: '已完成', failed: '失败' })[value] || value },
+    itemStatusType(value) { return ({ queued: 'info', triggering: 'warning', triggered: 'info', running: 'warning', success: 'success', failed: 'danger' })[value] || 'info' }
   }
 }
 </script>

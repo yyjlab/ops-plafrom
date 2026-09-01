@@ -8,7 +8,7 @@ import ssl
 import threading
 import time
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urljoin
 from urllib.request import HTTPSHandler, Request, build_opener
 
 from app.core.config import settings
@@ -128,12 +128,133 @@ def _trigger_jenkins_job(
     request = Request(_jenkins_job_endpoint(base_url, job_name), data=payload, method="POST", headers=headers)
     try:
         with opener.open(request, timeout=timeout) as response:
-            return response.status, response.headers.get("Location", ""), "Jenkins 已接收构建请求"
+            queue_url = response.headers.get("Location", "")
+            return response.status, urljoin(base_url.rstrip("/") + "/", queue_url) if queue_url else "", "Jenkins 已接收构建请求"
     except HTTPError as exc:
         message = exc.read().decode("utf-8", errors="replace").strip() or str(exc.reason)
         return exc.code, exc.headers.get("Location", ""), message
     except URLError as exc:
         return 0, "", f"Jenkins 请求异常：{exc.reason}"
+
+
+def _jenkins_json(url: str, base_url: str, username: str, password: str, timeout: int, verify_tls: bool) -> tuple[int, dict, str]:
+    opener = _jenkins_opener(verify_tls)
+    auth_header = _jenkins_auth_header(username, password)
+    headers = {"Authorization": auth_header}
+    headers.update(_jenkins_crumb(base_url, auth_header, opener, timeout))
+    request = Request(url, method="GET", headers=headers)
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            payload = response.read().decode("utf-8")
+            return response.status, json.loads(payload), ""
+    except HTTPError as exc:
+        message = exc.read().decode("utf-8", errors="replace").strip() or str(exc.reason)
+        return exc.code, {}, message
+    except URLError as exc:
+        return 0, {}, f"Jenkins 请求异常：{exc.reason}"
+    except json.JSONDecodeError as exc:
+        return 0, {}, f"Jenkins 响应不是合法 JSON：{exc}"
+
+
+def _recalculate_batch_status(db, batch: ReleaseBatch) -> None:
+    all_items = db.query(ReleaseItem).filter(ReleaseItem.release_batch_id == batch.id).all()
+    batch.success_count = sum(1 for item in all_items if item.status == "success")
+    batch.failure_count = sum(1 for item in all_items if item.status == "failed")
+    if any(item.status in {"queued", "triggering", "triggered", "running"} for item in all_items):
+        batch.status = "running"
+    elif batch.failure_count == 0:
+        batch.status = "success"
+        batch.finished_at = batch.finished_at or beijing_now()
+    elif batch.success_count:
+        batch.status = "partial"
+        batch.finished_at = batch.finished_at or beijing_now()
+    else:
+        batch.status = "failed"
+        batch.finished_at = batch.finished_at or beijing_now()
+
+
+def _jenkins_settings_for_batch(batch: ReleaseBatch) -> tuple[str, str, str, int, bool]:
+    if batch.environment == "prod":
+        return (
+            settings.jenkins_prod_url,
+            settings.jenkins_prod_username,
+            settings.jenkins_prod_api_token or settings.jenkins_prod_password,
+            settings.jenkins_prod_timeout_seconds,
+            settings.jenkins_prod_verify_tls,
+        )
+    return (
+        settings.jenkins_pre_url,
+        settings.jenkins_pre_username,
+        settings.jenkins_pre_api_token or settings.jenkins_pre_password,
+        settings.jenkins_pre_timeout_seconds,
+        settings.jenkins_pre_verify_tls,
+    )
+
+
+def _build_status_message(build: dict) -> tuple[str, str]:
+    number = build.get("number")
+    url = build.get("url") or ""
+    prefix = f"Jenkins 构建 #{number}" if number else "Jenkins 构建"
+    if build.get("building"):
+        return "running", f"{prefix} 执行中{f'：{url}' if url else ''}"
+    result = build.get("result") or ""
+    if result == "SUCCESS":
+        return "success", f"{prefix} 成功{f'：{url}' if url else ''}"
+    if result:
+        return "failed", f"{prefix} 结束，结果 {result}{f'：{url}' if url else ''}"
+    return "triggered", f"{prefix} 已创建，等待 Jenkins 返回结果{f'：{url}' if url else ''}"
+
+
+def refresh_jenkins_statuses(db, batch: ReleaseBatch) -> None:
+    base_url, username, password, timeout, verify_tls = _jenkins_settings_for_batch(batch)
+    if not base_url or not username or not password:
+        return
+    items = db.query(ReleaseItem).filter(ReleaseItem.release_batch_id == batch.id, ReleaseItem.deploy_mode == "jenkins", ReleaseItem.jenkins_queue_url != "").order_by(ReleaseItem.sequence.asc()).all()
+    changed = False
+    for item in items:
+        if item.status in {"success", "failed"} and item.response_message.startswith("Jenkins 构建"):
+            continue
+        jenkins_url = item.jenkins_queue_url.rstrip("/")
+        build_url = jenkins_url
+        if "/queue/" in jenkins_url:
+            queue_api_url = f"{jenkins_url}/api/json"
+            status_code, queue_data, message = _jenkins_json(queue_api_url, base_url, username, password, timeout, verify_tls)
+            if status_code != 200:
+                if message and message[:4000] != item.response_message:
+                    item.response_message = message[:4000]
+                    _write_log(db, batch, f"查询 Jenkins 队列状态失败，HTTP {status_code or '请求异常'}：{message}", "ERROR", item)
+                    changed = True
+                continue
+            executable = queue_data.get("executable") or {}
+            build_url = executable.get("url")
+            if not build_url:
+                new_message = "Jenkins 已进入队列，等待分配构建编号"
+                if item.response_message != new_message:
+                    item.response_message = new_message
+                    changed = True
+                continue
+            if item.jenkins_queue_url != build_url:
+                item.jenkins_queue_url = build_url
+                changed = True
+        build_api_url = f"{build_url.rstrip('/')}/api/json"
+        build_status_code, build_data, build_message = _jenkins_json(build_api_url, base_url, username, password, timeout, verify_tls)
+        if build_status_code != 200:
+            if build_message and build_message[:4000] != item.response_message:
+                item.response_message = build_message[:4000]
+                _write_log(db, batch, f"查询 Jenkins 构建状态失败，HTTP {build_status_code or '请求异常'}：{build_message}", "ERROR", item)
+                changed = True
+            continue
+        new_status, new_message = _build_status_message(build_data)
+        if item.status != new_status or item.response_message != new_message:
+            item.status = new_status
+            item.response_message = new_message[:4000]
+            if new_status in {"success", "failed"}:
+                item.finished_at = beijing_now()
+            _write_log(db, batch, new_message, "ERROR" if new_status == "failed" else "INFO", item)
+            changed = True
+    if changed:
+        _recalculate_batch_status(db, batch)
+        db.commit()
 
 
 def _trigger_job(job_name: str, branch: str, release_type: str) -> tuple[int, str, str]:
@@ -238,21 +359,23 @@ def _run_pre_release(batch_id: int) -> None:
             db.commit()
             status_code, queue_url, message = _trigger_job(item.job_name, batch.branch, batch.release_type)
             item.http_status, item.jenkins_queue_url, item.response_message = status_code or None, queue_url, message[:4000]
-            item.triggered_at = item.finished_at = beijing_now()
-            if status_code == 201:
+            item.triggered_at = beijing_now()
+            if status_code in {200, 201}:
                 item.status = "triggered"
-                batch.success_count += 1
                 _write_log(db, batch, f"触发成功，HTTP {status_code}", item=item)
             else:
                 item.status = "failed"
+                item.finished_at = beijing_now()
                 batch.failure_count += 1
                 _write_log(db, batch, f"触发失败，HTTP {status_code or '请求异常'}：{message}", "ERROR", item)
             db.commit()
             if index < len(items) - 1 and batch.interval_seconds:
                 time.sleep(batch.interval_seconds)
-        batch.status = "success" if batch.failure_count == 0 else "partial" if batch.success_count else "failed"
-        batch.finished_at = beijing_now()
-        _write_log(db, batch, f"批次完成：成功 {batch.success_count}，失败 {batch.failure_count}")
+        _recalculate_batch_status(db, batch)
+        if batch.status == "running":
+            _write_log(db, batch, f"触发阶段完成：已触发 {batch.total_count - batch.failure_count}，触发失败 {batch.failure_count}；等待 Jenkins 构建结果")
+        else:
+            _write_log(db, batch, f"触发阶段完成：已触发 {batch.total_count - batch.failure_count}，触发失败 {batch.failure_count}")
         db.commit()
     except Exception as exc:
         logger.exception("Pre release batch=%s failed", batch_id)
@@ -285,10 +408,11 @@ def _run_prod_release(batch_id: int) -> None:
                     status_code, queue_url, message = _trigger_prod_job(item.job_name, batch.branch, "frontend")
                     item.http_status, item.jenkins_queue_url, item.response_message = status_code or None, queue_url, message[:4000]
                     item.status = "triggered" if status_code in {200, 201} else "failed"
+                    item.triggered_at = beijing_now()
                     if item.status == "triggered":
-                        batch.success_count += 1
                         _write_log(db, batch, f"生产 Jenkins 已接收构建请求，HTTP {status_code}", item=item)
                     else:
+                        item.finished_at = beijing_now()
                         batch.failure_count += 1
                         _write_log(db, batch, f"生产 Jenkins 触发失败，HTTP {status_code or '请求异常'}：{message}", "ERROR", item)
                 else:
@@ -302,10 +426,11 @@ def _run_prod_release(batch_id: int) -> None:
                         status_code, queue_url, message = _trigger_prod_job(item.job_name, batch.branch, "backend")
                         item.http_status, item.jenkins_queue_url, item.response_message = status_code or None, queue_url, message[:4000]
                         item.status = "triggered" if status_code in {200, 201} else "failed"
+                        item.triggered_at = beijing_now()
                         if item.status == "triggered":
-                            batch.success_count += 1
                             _write_log(db, batch, f"生产 Jenkins 已接收 mall-back 构建请求，HTTP {status_code}", item=item)
                         else:
+                            item.finished_at = beijing_now()
                             batch.failure_count += 1
                             _write_log(db, batch, f"mall-back Jenkins 触发失败，HTTP {status_code or '请求异常'}：{message}", "ERROR", item)
                     else:
@@ -320,9 +445,9 @@ def _run_prod_release(batch_id: int) -> None:
                         db.commit()
                         _wait_prod_rollout(apps, item.job_name)
                         item.rollout_status, item.status, item.response_message = "success", "success", "Kubernetes 滚动发布完成"
+                        item.triggered_at = item.finished_at = beijing_now()
                         batch.success_count += 1
                         _write_log(db, batch, "Kubernetes 滚动发布完成", item=item)
-                item.triggered_at = item.finished_at = beijing_now()
             except Exception as exc:
                 logger.exception("Production release batch=%s job=%s failed", batch.id, item.job_name)
                 item.status, item.rollout_status, item.response_message, item.finished_at = "failed", "failed", str(exc)[:4000], beijing_now()
@@ -334,9 +459,12 @@ def _run_prod_release(batch_id: int) -> None:
             db.commit()
             if index < len(items) - 1 and batch.interval_seconds:
                 time.sleep(batch.interval_seconds)
-        batch.status = "success" if batch.failure_count == 0 else "partial" if batch.success_count else "failed"
-        batch.finished_at = beijing_now()
-        _write_log(db, batch, f"生产发布批次完成：成功 {batch.success_count}，失败 {batch.failure_count}")
+        _recalculate_batch_status(db, batch)
+        if batch.status == "running":
+            batch.status = "running"
+            _write_log(db, batch, f"生产触发阶段完成：成功 {batch.success_count}，失败 {batch.failure_count}；等待 Jenkins 构建结果")
+        else:
+            _write_log(db, batch, f"生产发布批次完成：成功 {batch.success_count}，失败 {batch.failure_count}")
         db.commit()
     except Exception as exc:
         logger.exception("Production release batch=%s failed", batch_id)

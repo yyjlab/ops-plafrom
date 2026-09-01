@@ -10,7 +10,7 @@ from app.core.timezone import beijing_now, format_datetime
 from app.models.application import Application, ReleaseBatch, ReleaseItem, ReleaseLog
 from app.schemas.application import ApplicationServiceCreate, ApplicationServiceUpdate, PreReleaseCreate
 from app.schemas.common import ApiResponse
-from app.services.release_service import default_interval, parse_jobs, start_pre_release, start_prod_release, validate_pre_jenkins_settings, validate_prod_release_settings
+from app.services.release_service import default_interval, parse_jobs, refresh_jenkins_statuses, start_pre_release, start_prod_release, validate_pre_jenkins_settings, validate_prod_release_settings
 from app.services.release_status_service import ReleaseStatusService
 
 router = APIRouter(prefix="/api/v1", tags=["应用运维"])
@@ -34,6 +34,7 @@ def _release_result(status: str) -> tuple[str, str]:
         "queued": ("等待执行", "info"),
         "triggering": ("处理中", "warning"),
         "triggered": ("已触发", "success"),
+        "running": ("构建中", "warning"),
         "success": ("发布完成", "success"),
         "failed": ("失败", "danger"),
     }
@@ -138,6 +139,16 @@ def get_pre_release(batch_id: int, db: Session = Depends(get_db), _=Depends(requ
     return ApiResponse.ok(data=_batch_dict(batch, include_items=True, db=db))
 
 
+@router.post("/pre-releases/{batch_id}/refresh-jenkins-status")
+def refresh_pre_release_jenkins_status(batch_id: int, db: Session = Depends(get_db), _=Depends(require_system_admin)):
+    batch = db.query(ReleaseBatch).filter(ReleaseBatch.id == batch_id, ReleaseBatch.environment == "pre").first()
+    if not batch:
+        return ApiResponse.error("发布批次不存在")
+    refresh_jenkins_statuses(db, batch)
+    db.refresh(batch)
+    return ApiResponse.ok(data=_batch_dict(batch, include_items=True, db=db), msg="Jenkins 状态已刷新")
+
+
 @router.post("/pre-releases")
 def create_pre_release(data: PreReleaseCreate, db: Session = Depends(get_db), current_user=Depends(require_system_admin)):
     try:
@@ -182,9 +193,9 @@ def release_dashboard(
         query = query.filter(ReleaseItem.job_name.contains(keyword))
     total = query.count()
     summary = query.with_entities(
-        func.sum(case((ReleaseItem.status.in_(["triggered", "success"]), 1), else_=0)),
+        func.sum(case((ReleaseItem.status == "success", 1), else_=0)),
         func.sum(case((ReleaseItem.status == "failed", 1), else_=0)),
-        func.sum(case((ReleaseItem.status.in_(["queued", "triggering"]), 1), else_=0)),
+        func.sum(case((ReleaseItem.status.in_(["queued", "triggering", "triggered", "running"]), 1), else_=0)),
     ).one()
     records = query.order_by(published_time.desc(), ReleaseItem.id.desc()).offset((page - 1) * page_size).limit(page_size).all()
     return ApiResponse.ok(data={
@@ -247,6 +258,16 @@ def get_prod_release(batch_id: int, db: Session = Depends(get_db), _=Depends(req
     if not batch:
         return ApiResponse.error("发布批次不存在")
     return ApiResponse.ok(data=_batch_dict(batch, include_items=True, db=db))
+
+
+@router.post("/prod-releases/{batch_id}/refresh-jenkins-status")
+def refresh_prod_release_jenkins_status(batch_id: int, db: Session = Depends(get_db), _=Depends(require_system_admin)):
+    batch = db.query(ReleaseBatch).filter(ReleaseBatch.id == batch_id, ReleaseBatch.environment == "prod").first()
+    if not batch:
+        return ApiResponse.error("发布批次不存在")
+    refresh_jenkins_statuses(db, batch)
+    db.refresh(batch)
+    return ApiResponse.ok(data=_batch_dict(batch, include_items=True, db=db), msg="Jenkins 状态已刷新")
 
 
 @router.post("/prod-releases")
