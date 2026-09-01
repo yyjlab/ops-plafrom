@@ -1,10 +1,9 @@
-from datetime import datetime
-
 from fastapi import APIRouter, Depends, Request
 from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user, get_db
 from app.core.security import create_access_token, verify_password
+from app.core.timezone import beijing_now
 from app.models.user import User
 from app.schemas.auth import LoginRequest
 from app.schemas.common import ApiResponse
@@ -22,7 +21,7 @@ def login(data: LoginRequest, request: Request, db: Session = Depends(get_db)):
         return ApiResponse.error("用户名或密码错误")
     if user.is_disabled == 0:
         return ApiResponse.error("账号已被禁用，请联系系统管理员")
-    user.last_login_time = datetime.now()
+    user.last_login_time = beijing_now()
     user.last_login_ip = request.client.host if request.client else ""
     user.update_user = user.id
     db.commit()

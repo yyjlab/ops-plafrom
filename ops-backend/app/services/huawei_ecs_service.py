@@ -4,10 +4,10 @@ import json
 import logging
 import threading
 import uuid
-from datetime import datetime
 from typing import Any
 
 from app.core.config import settings
+from app.core.timezone import beijing_now
 from app.db.session import SessionLocal
 from app.models.resource import CloudServer
 
@@ -119,7 +119,7 @@ class HuaweiEcsService:
             raise RuntimeError("华为云 ECS 同步正在执行，请稍后再试")
 
         batch_id = str(uuid.uuid4())
-        sync_time = datetime.now()
+        sync_time = beijing_now()
         db = SessionLocal()
         try:
             project_ids = self._project_ids()
@@ -131,12 +131,17 @@ class HuaweiEcsService:
             )
             created = 0
             updated = 0
+            fetched_total = 0
+            seen_instance_ids: set[str] = set()
             for project_id in project_ids:
-                for server in self._list_servers(project_id):
+                servers = self._list_servers(project_id)
+                fetched_total += len(servers)
+                for server in servers:
                     instance_id = str(server.get("id") or "")
                     if not instance_id:
                         logger.warning("Skip Huawei ECS response without instance id: %s", server)
                         continue
+                    seen_instance_ids.add(instance_id)
                     metadata = _as_dict(server.get("metadata"))
                     flavor = _as_dict(server.get("flavor"))
                     private_ip, public_ip = _ip_values(server)
@@ -176,12 +181,15 @@ class HuaweiEcsService:
                     record.sync_batch_id = batch_id
                     record.is_active = 1
 
+            if not seen_instance_ids:
+                raise RuntimeError("华为云 ECS 同步未获取到任何实例，已跳过失效标记以保留现有清单")
+
             # Mark missing resources only after every page has completed.
             deactivated = db.query(CloudServer).filter(
                 CloudServer.provider == "huawei",
                 CloudServer.region == settings.huawei_ecs_region,
                 CloudServer.project_id.in_(project_ids),
-                CloudServer.sync_batch_id != batch_id,
+                CloudServer.instance_id.notin_(seen_instance_ids),
                 CloudServer.is_active == 1,
             ).update({CloudServer.is_active: 0}, synchronize_session=False)
             db.commit()

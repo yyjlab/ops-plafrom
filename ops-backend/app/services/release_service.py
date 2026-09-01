@@ -7,12 +7,12 @@ import re
 import ssl
 import threading
 import time
-from datetime import datetime
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPSHandler, Request, build_opener
 
 from app.core.config import settings
+from app.core.timezone import beijing_now
 from app.db.session import SessionLocal
 from app.models.application import ReleaseBatch, ReleaseItem, ReleaseLog
 from app.services.k8s_service import HAS_K8S, K8sService
@@ -185,7 +185,7 @@ def _run_pre_release(batch_id: int) -> None:
         batch = db.query(ReleaseBatch).filter(ReleaseBatch.id == batch_id).first()
         if not batch:
             return
-        batch.status, batch.started_at = "running", datetime.now()
+        batch.status, batch.started_at = "running", beijing_now()
         _write_log(db, batch, f"开始预发{batch.release_type}发布，共 {batch.total_count} 个 Job，间隔 {batch.interval_seconds} 秒")
         db.commit()
         items = db.query(ReleaseItem).filter(ReleaseItem.release_batch_id == batch.id).order_by(ReleaseItem.sequence.asc()).all()
@@ -195,7 +195,7 @@ def _run_pre_release(batch_id: int) -> None:
             db.commit()
             status_code, queue_url, message = _trigger_job(item.job_name, batch.branch, batch.release_type)
             item.http_status, item.jenkins_queue_url, item.response_message = status_code or None, queue_url, message[:4000]
-            item.triggered_at = item.finished_at = datetime.now()
+            item.triggered_at = item.finished_at = beijing_now()
             if status_code == 201:
                 item.status = "triggered"
                 batch.success_count += 1
@@ -208,13 +208,13 @@ def _run_pre_release(batch_id: int) -> None:
             if index < len(items) - 1 and batch.interval_seconds:
                 time.sleep(batch.interval_seconds)
         batch.status = "success" if batch.failure_count == 0 else "partial" if batch.success_count else "failed"
-        batch.finished_at = datetime.now()
+        batch.finished_at = beijing_now()
         _write_log(db, batch, f"批次完成：成功 {batch.success_count}，失败 {batch.failure_count}")
         db.commit()
     except Exception as exc:
         logger.exception("Pre release batch=%s failed", batch_id)
         if batch:
-            batch.status, batch.finished_at = "failed", datetime.now()
+            batch.status, batch.finished_at = "failed", beijing_now()
             _write_log(db, batch, f"批次执行异常：{exc}", "ERROR")
             db.commit()
     finally:
@@ -227,7 +227,7 @@ def _run_prod_release(batch_id: int) -> None:
         batch = db.query(ReleaseBatch).filter(ReleaseBatch.id == batch_id).first()
         if not batch:
             return
-        batch.status, batch.started_at = "running", datetime.now()
+        batch.status, batch.started_at = "running", beijing_now()
         _write_log(db, batch, f"开始生产{batch.release_type}发布，共 {batch.total_count} 个服务，间隔 {batch.interval_seconds} 秒")
         db.commit()
         items = db.query(ReleaseItem).filter(ReleaseItem.release_batch_id == batch.id).order_by(ReleaseItem.sequence.asc()).all()
@@ -279,10 +279,10 @@ def _run_prod_release(batch_id: int) -> None:
                         item.rollout_status, item.status, item.response_message = "success", "success", "Kubernetes 滚动发布完成"
                         batch.success_count += 1
                         _write_log(db, batch, "Kubernetes 滚动发布完成", item=item)
-                item.triggered_at = item.finished_at = datetime.now()
+                item.triggered_at = item.finished_at = beijing_now()
             except Exception as exc:
                 logger.exception("Production release batch=%s job=%s failed", batch.id, item.job_name)
-                item.status, item.rollout_status, item.response_message, item.finished_at = "failed", "failed", str(exc)[:4000], datetime.now()
+                item.status, item.rollout_status, item.response_message, item.finished_at = "failed", "failed", str(exc)[:4000], beijing_now()
                 batch.failure_count += 1
                 _write_log(db, batch, f"发布失败：{exc}", "ERROR", item)
             finally:
@@ -292,13 +292,13 @@ def _run_prod_release(batch_id: int) -> None:
             if index < len(items) - 1 and batch.interval_seconds:
                 time.sleep(batch.interval_seconds)
         batch.status = "success" if batch.failure_count == 0 else "partial" if batch.success_count else "failed"
-        batch.finished_at = datetime.now()
+        batch.finished_at = beijing_now()
         _write_log(db, batch, f"生产发布批次完成：成功 {batch.success_count}，失败 {batch.failure_count}")
         db.commit()
     except Exception as exc:
         logger.exception("Production release batch=%s failed", batch_id)
         if batch:
-            batch.status, batch.finished_at = "failed", datetime.now()
+            batch.status, batch.finished_at = "failed", beijing_now()
             _write_log(db, batch, f"批次执行异常：{exc}", "ERROR")
             db.commit()
     finally:

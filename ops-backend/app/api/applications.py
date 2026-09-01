@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.deps import get_current_user, get_db, require_system_admin
+from app.core.timezone import beijing_now, format_datetime
 from app.models.application import Application, ReleaseBatch, ReleaseItem, ReleaseLog
 from app.schemas.application import ApplicationServiceCreate, ApplicationServiceUpdate, PreReleaseCreate
 from app.schemas.common import ApiResponse
@@ -16,7 +17,7 @@ router = APIRouter(prefix="/api/v1", tags=["应用运维"])
 
 
 def _service_dict(item: Application) -> dict:
-    return {"id": item.id, "service_name": item.name, "project_name": item.project_name or "", "project_owner": item.project_owner or "", "project_group": item.project_group or "", "repository_url": item.repository_url or "", "jenkins_url": item.jenkins_url or "", "remark": item.description or "", "create_time": item.create_time, "update_time": item.update_time}
+    return {"id": item.id, "service_name": item.name, "project_name": item.project_name or "", "project_owner": item.project_owner or "", "project_group": item.project_group or "", "repository_url": item.repository_url or "", "jenkins_url": item.jenkins_url or "", "remark": item.description or "", "create_time": format_datetime(item.create_time), "update_time": format_datetime(item.update_time)}
 
 
 def _apply_service_data(item: Application, data: ApplicationServiceCreate | ApplicationServiceUpdate) -> None:
@@ -25,7 +26,7 @@ def _apply_service_data(item: Application, data: ApplicationServiceCreate | Appl
 
 
 def _item_dict(item: ReleaseItem) -> dict:
-    return {"id": item.id, "job_name": item.job_name, "sequence": item.sequence, "status": item.status, "http_status": item.http_status, "jenkins_queue_url": item.jenkins_queue_url, "response_message": item.response_message, "triggered_at": item.triggered_at, "finished_at": item.finished_at, "deploy_mode": item.deploy_mode, "namespace": item.namespace, "container_name": item.container_name, "previous_image": item.previous_image, "target_image": item.target_image, "rollout_status": item.rollout_status}
+    return {"id": item.id, "job_name": item.job_name, "sequence": item.sequence, "status": item.status, "http_status": item.http_status, "jenkins_queue_url": item.jenkins_queue_url, "response_message": item.response_message, "triggered_at": format_datetime(item.triggered_at), "finished_at": format_datetime(item.finished_at), "deploy_mode": item.deploy_mode, "namespace": item.namespace, "container_name": item.container_name, "previous_image": item.previous_image, "target_image": item.target_image, "rollout_status": item.rollout_status}
 
 
 def _release_result(status: str) -> tuple[str, str]:
@@ -40,11 +41,11 @@ def _release_result(status: str) -> tuple[str, str]:
 
 
 def _batch_dict(batch: ReleaseBatch, include_items: bool = False, db: Session | None = None) -> dict:
-    data = {"id": batch.id, "environment": batch.environment, "release_type": batch.release_type, "branch": batch.branch, "interval_seconds": batch.interval_seconds, "status": batch.status, "total_count": batch.total_count, "success_count": batch.success_count, "failure_count": batch.failure_count, "triggered_name": batch.triggered_name, "started_at": batch.started_at, "finished_at": batch.finished_at, "create_time": batch.create_time}
+    data = {"id": batch.id, "environment": batch.environment, "release_type": batch.release_type, "branch": batch.branch, "interval_seconds": batch.interval_seconds, "status": batch.status, "total_count": batch.total_count, "success_count": batch.success_count, "failure_count": batch.failure_count, "triggered_name": batch.triggered_name, "started_at": format_datetime(batch.started_at), "finished_at": format_datetime(batch.finished_at), "create_time": format_datetime(batch.create_time)}
     if include_items and db:
         data["source_content"] = batch.source_content
         data["items"] = [_item_dict(item) for item in db.query(ReleaseItem).filter(ReleaseItem.release_batch_id == batch.id).order_by(ReleaseItem.sequence.asc()).all()]
-        data["logs"] = [{"id": log.id, "level": log.level, "message": log.message, "create_time": log.create_time} for log in db.query(ReleaseLog).filter(ReleaseLog.release_batch_id == batch.id).order_by(ReleaseLog.id.asc()).all()]
+        data["logs"] = [{"id": log.id, "level": log.level, "message": log.message, "create_time": format_datetime(log.create_time)} for log in db.query(ReleaseLog).filter(ReleaseLog.release_batch_id == batch.id).order_by(ReleaseLog.id.asc()).all()]
     return data
 
 
@@ -111,7 +112,7 @@ def delete_application_service(application_id: int, db: Session = Depends(get_db
     item = db.query(Application).filter(Application.id == application_id, Application.is_deleted == 0).first()
     if not item:
         return ApiResponse.error("应用服务不存在")
-    item.is_deleted, item.delete_user, item.delete_time, item.update_user = 1, current_user.id, datetime.now(), current_user.id
+    item.is_deleted, item.delete_user, item.delete_time, item.update_user = 1, current_user.id, beijing_now(), current_user.id
     db.commit()
     return ApiResponse.ok(msg="应用服务已删除")
 
@@ -196,7 +197,7 @@ def release_dashboard(
                 "service_name": item.job_name,
                 "environment": batch.environment,
                 "release_type": batch.release_type,
-                "published_time": item.finished_at or item.triggered_at or batch.create_time,
+                "published_time": format_datetime(item.finished_at or item.triggered_at or batch.create_time),
                 "status": item.status,
                 "result_label": _release_result(item.status)[0],
                 "result_type": _release_result(item.status)[1],
