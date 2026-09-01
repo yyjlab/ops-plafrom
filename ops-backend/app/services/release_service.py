@@ -117,6 +117,11 @@ def _jenkins_job_builds_endpoint(base_url: str, job_name: str) -> str:
     return f"{base_url.rstrip('/')}/job/{_job_path(job_name)}/api/json?tree={quote(tree, safe='[]=,')}"
 
 
+def _jenkins_job_info_endpoint(base_url: str, job_name: str) -> str:
+    tree = "name,url,buildable,property[parameterDefinitions[name,type,defaultParameterValue[value]]]"
+    return f"{base_url.rstrip('/')}/job/{_job_path(job_name)}/api/json?tree={quote(tree, safe='[]=,')}"
+
+
 def _extract_queue_id(jenkins_url: str) -> int | None:
     match = re.search(r"/queue/item/(\d+)/?", jenkins_url)
     return int(match.group(1)) if match else None
@@ -382,6 +387,83 @@ def _trigger_prod_job(job_name: str, branch: str, release_type: str) -> tuple[in
         job_name,
         parameters,
     )
+
+
+def _jenkins_parameter_names(job_data: dict) -> set[str]:
+    names = set()
+    for prop in job_data.get("property") or []:
+        for definition in prop.get("parameterDefinitions") or []:
+            name = definition.get("name")
+            if name:
+                names.add(name)
+    return names
+
+
+def _check_jenkins_job(base_url: str, username: str, password: str, timeout: int, verify_tls: bool, job_name: str, required_parameters: set[str]) -> dict:
+    result = {"name": job_name, "target": "jenkins", "ok": True, "checks": []}
+    status_code, job_data, message = _jenkins_json(_jenkins_job_info_endpoint(base_url, job_name), base_url, username, password, timeout, verify_tls)
+    if status_code == 404:
+        result["ok"] = False
+        result["checks"].append({"name": "Jenkins Job", "ok": False, "message": "Job 不存在或当前账号无权限访问"})
+        return result
+    if status_code != 200:
+        result["ok"] = False
+        result["checks"].append({"name": "Jenkins Job", "ok": False, "message": f"访问失败，HTTP {status_code or '请求异常'}：{message}"})
+        return result
+    if job_data.get("buildable") is False:
+        result["ok"] = False
+        result["checks"].append({"name": "Jenkins Job", "ok": False, "message": "Job 当前不可构建"})
+    else:
+        result["checks"].append({"name": "Jenkins Job", "ok": True, "message": "Job 可访问且可构建"})
+    parameter_names = _jenkins_parameter_names(job_data)
+    for parameter in sorted(required_parameters):
+        ok = parameter in parameter_names
+        result["ok"] = result["ok"] and ok
+        result["checks"].append({"name": f"参数 {parameter}", "ok": ok, "message": "已配置" if ok else "缺少该构建参数"})
+    return result
+
+
+def precheck_release(environment: str, release_type: str, jobs: list[str]) -> dict:
+    if environment == "prod":
+        base_url, username, password, timeout, verify_tls = (
+            settings.jenkins_prod_url,
+            settings.jenkins_prod_username,
+            settings.jenkins_prod_api_token or settings.jenkins_prod_password,
+            settings.jenkins_prod_timeout_seconds,
+            settings.jenkins_prod_verify_tls,
+        )
+    else:
+        base_url, username, password, timeout, verify_tls = (
+            settings.jenkins_pre_url,
+            settings.jenkins_pre_username,
+            settings.jenkins_pre_api_token or settings.jenkins_pre_password,
+            settings.jenkins_pre_timeout_seconds,
+            settings.jenkins_pre_verify_tls,
+        )
+    items = []
+    for job_name in jobs:
+        if environment == "prod" and release_type == "backend" and job_name != "mall-back":
+            item = {"name": job_name, "target": "k8s/swr", "ok": True, "checks": []}
+            try:
+                k8s_service, _, _, _, _ = _read_prod_deployment(job_name)
+                k8s_service.close()
+                item["checks"].append({"name": "K8s Deployment", "ok": True, "message": "Deployment 存在"})
+            except Exception as exc:
+                item["ok"] = False
+                item["checks"].append({"name": "K8s Deployment", "ok": False, "message": str(exc)})
+            try:
+                image = _latest_swr_image(job_name)
+                item["checks"].append({"name": "SWR 镜像", "ok": True, "message": image})
+            except Exception as exc:
+                item["ok"] = False
+                item["checks"].append({"name": "SWR 镜像", "ok": False, "message": str(exc)})
+            items.append(item)
+            continue
+        required_parameters = {"branch"}
+        if release_type == "backend" and job_name == "mall-back":
+            required_parameters.add("env")
+        items.append(_check_jenkins_job(base_url, username, password, timeout, verify_tls, job_name, required_parameters))
+    return {"ok": all(item["ok"] for item in items), "items": items}
 
 
 def _latest_swr_image(repository: str) -> str:

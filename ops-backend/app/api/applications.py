@@ -10,7 +10,7 @@ from app.core.timezone import beijing_now, format_datetime
 from app.models.application import Application, ReleaseBatch, ReleaseItem, ReleaseLog
 from app.schemas.application import ApplicationServiceCreate, ApplicationServiceUpdate, PreReleaseCreate
 from app.schemas.common import ApiResponse
-from app.services.release_service import default_interval, parse_jobs, refresh_jenkins_statuses, start_pre_release, start_prod_release, validate_pre_jenkins_settings, validate_prod_release_settings
+from app.services.release_service import default_interval, parse_jobs, precheck_release, refresh_jenkins_statuses, start_pre_release, start_prod_release, validate_pre_jenkins_settings, validate_prod_release_settings
 from app.services.release_status_service import ReleaseStatusService
 
 router = APIRouter(prefix="/api/v1", tags=["应用发布"])
@@ -142,6 +142,16 @@ def get_pre_release(batch_id: int, db: Session = Depends(get_db), _=Depends(requ
     return ApiResponse.ok(data=_batch_dict(batch, include_items=True, db=db))
 
 
+@router.post("/pre-releases/precheck")
+def precheck_pre_release(data: PreReleaseCreate, _=Depends(require_system_admin)):
+    try:
+        validate_pre_jenkins_settings()
+        jobs = parse_jobs(data.jobs_content)
+    except ValueError as exc:
+        return ApiResponse.error(str(exc))
+    return ApiResponse.ok(data=precheck_release("pre", data.release_type, jobs), msg="发布前检查完成")
+
+
 @router.post("/pre-releases/{batch_id}/refresh-jenkins-status")
 def refresh_pre_release_jenkins_status(batch_id: int, db: Session = Depends(get_db), _=Depends(require_system_admin)):
     batch = db.query(ReleaseBatch).filter(ReleaseBatch.id == batch_id, ReleaseBatch.environment == "pre").first()
@@ -157,8 +167,11 @@ def create_pre_release(data: PreReleaseCreate, db: Session = Depends(get_db), cu
     try:
         validate_pre_jenkins_settings()
         jobs = parse_jobs(data.jobs_content)
+        precheck = precheck_release("pre", data.release_type, jobs)
     except ValueError as exc:
         return ApiResponse.error(str(exc))
+    if not precheck["ok"]:
+        return ApiResponse.error("发布前检查未通过，请先点击发布前检查查看失败项")
     batch = ReleaseBatch(environment="pre", release_type=data.release_type, branch=data.branch.strip(), interval_seconds=data.interval_seconds, source_content=data.jobs_content, total_count=len(jobs), triggered_by=current_user.id, triggered_name=current_user.username, create_user=current_user.id, update_user=current_user.id)
     db.add(batch)
     db.flush()
@@ -263,6 +276,16 @@ def get_prod_release(batch_id: int, db: Session = Depends(get_db), _=Depends(req
     return ApiResponse.ok(data=_batch_dict(batch, include_items=True, db=db))
 
 
+@router.post("/prod-releases/precheck")
+def precheck_prod_release(data: PreReleaseCreate, _=Depends(require_system_admin)):
+    try:
+        jobs = parse_jobs(data.jobs_content)
+        validate_prod_release_settings(data.release_type, jobs)
+    except ValueError as exc:
+        return ApiResponse.error(str(exc))
+    return ApiResponse.ok(data=precheck_release("prod", data.release_type, jobs), msg="发布前检查完成")
+
+
 @router.post("/prod-releases/{batch_id}/refresh-jenkins-status")
 def refresh_prod_release_jenkins_status(batch_id: int, db: Session = Depends(get_db), _=Depends(require_system_admin)):
     batch = db.query(ReleaseBatch).filter(ReleaseBatch.id == batch_id, ReleaseBatch.environment == "prod").first()
@@ -278,8 +301,11 @@ def create_prod_release(data: PreReleaseCreate, db: Session = Depends(get_db), c
     try:
         jobs = parse_jobs(data.jobs_content)
         validate_prod_release_settings(data.release_type, jobs)
+        precheck = precheck_release("prod", data.release_type, jobs)
     except ValueError as exc:
         return ApiResponse.error(str(exc))
+    if not precheck["ok"]:
+        return ApiResponse.error("发布前检查未通过，请先点击发布前检查查看失败项")
     batch = ReleaseBatch(environment="prod", release_type=data.release_type, branch=data.branch.strip(), interval_seconds=data.interval_seconds, source_content=data.jobs_content, total_count=len(jobs), triggered_by=current_user.id, triggered_name=current_user.username, create_user=current_user.id, update_user=current_user.id)
     db.add(batch)
     db.flush()
