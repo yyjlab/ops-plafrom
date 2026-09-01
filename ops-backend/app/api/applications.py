@@ -168,7 +168,7 @@ def release_dashboard(
     db: Session = Depends(get_db),
     _=Depends(get_current_user),
 ):
-    published_time = func.coalesce(ReleaseItem.finished_at, ReleaseItem.triggered_at, ReleaseBatch.create_time)
+    published_time = ReleaseBatch.create_time
     query = db.query(ReleaseItem, ReleaseBatch).join(ReleaseBatch, ReleaseBatch.id == ReleaseItem.release_batch_id)
     if start_date:
         query = query.filter(published_time >= datetime.combine(start_date, time.min))
@@ -197,7 +197,7 @@ def release_dashboard(
                 "service_name": item.job_name,
                 "environment": batch.environment,
                 "release_type": batch.release_type,
-                "published_time": format_datetime(item.finished_at or item.triggered_at or batch.create_time),
+                "published_time": format_datetime(batch.create_time),
                 "status": item.status,
                 "result_label": _release_result(item.status)[0],
                 "result_type": _release_result(item.status)[1],
