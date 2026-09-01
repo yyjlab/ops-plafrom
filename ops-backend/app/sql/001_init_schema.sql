@@ -96,6 +96,11 @@ CREATE TABLE IF NOT EXISTS `release_item` (
   `status` VARCHAR(20) NOT NULL DEFAULT 'queued' COMMENT '明细状态：queued等待、triggering处理中、triggered已触发、success完成、failed失败',
   `http_status` INT DEFAULT NULL COMMENT '调用 Jenkins 接口返回的 HTTP 状态码',
   `jenkins_queue_url` VARCHAR(1000) NOT NULL DEFAULT '' COMMENT 'Jenkins 队列任务链接',
+  `jenkins_queue_id` INT DEFAULT NULL COMMENT 'Jenkins 队列任务 ID',
+  `jenkins_build_number` INT DEFAULT NULL COMMENT 'Jenkins 构建编号',
+  `jenkins_build_url` VARCHAR(1000) NOT NULL DEFAULT '' COMMENT 'Jenkins 构建链接',
+  `jenkins_result` VARCHAR(30) NOT NULL DEFAULT '' COMMENT 'Jenkins 构建结果，例如 SUCCESS、FAILURE、ABORTED',
+  `jenkins_building` TINYINT NOT NULL DEFAULT 0 COMMENT 'Jenkins 是否仍在构建：1是 0否',
   `response_message` TEXT NOT NULL COMMENT '发布执行结果或错误信息',
   `triggered_at` DATETIME DEFAULT NULL COMMENT '开始触发发布时间',
   `finished_at` DATETIME DEFAULT NULL COMMENT '本服务处理完成时间',
@@ -111,7 +116,9 @@ CREATE TABLE IF NOT EXISTS `release_item` (
   `update_time` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
   PRIMARY KEY (`id`),
   KEY `idx_release_item_batch` (`release_batch_id`),
-  KEY `idx_release_item_status` (`status`)
+  KEY `idx_release_item_status` (`status`),
+  KEY `idx_release_item_jenkins_queue_id` (`jenkins_queue_id`),
+  KEY `idx_release_item_jenkins_build_number` (`jenkins_build_number`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='应用发布明细';
 
 CREATE TABLE IF NOT EXISTS `release_log` (

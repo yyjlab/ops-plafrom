@@ -122,6 +122,11 @@ def _extract_queue_id(jenkins_url: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def _extract_build_number(build_url: str) -> int | None:
+    match = re.search(r"/(\d+)/?$", build_url.rstrip("/"))
+    return int(match.group(1)) if match else None
+
+
 def _trigger_jenkins_job(
     base_url: str,
     username: str,
@@ -216,6 +221,18 @@ def _build_status_message(build: dict) -> tuple[str, str]:
     return "triggered", f"{prefix} 已创建，等待 Jenkins 返回结果{f'：{url}' if url else ''}"
 
 
+def _apply_jenkins_build(item: ReleaseItem, build: dict) -> tuple[str, str]:
+    build_url = build.get("url") or item.jenkins_build_url or item.jenkins_queue_url
+    build_number = build.get("number") or _extract_build_number(build_url)
+    item.jenkins_build_url = build_url or ""
+    item.jenkins_build_number = build_number
+    item.jenkins_result = build.get("result") or ""
+    item.jenkins_building = 1 if build.get("building") else 0
+    if build_url:
+        item.jenkins_queue_url = build_url
+    return _build_status_message(build)
+
+
 def _find_build_by_queue_id(base_url: str, username: str, password: str, timeout: int, verify_tls: bool, job_name: str, queue_id: int | None) -> tuple[int, dict, str]:
     if queue_id is None:
         return 0, {}, ""
@@ -262,9 +279,12 @@ def refresh_jenkins_statuses(db, batch: ReleaseBatch) -> None:
         if item.status in {"success", "failed"} and item.response_message.startswith("Jenkins 构建"):
             continue
         jenkins_url = item.jenkins_queue_url.rstrip("/")
-        build_url = jenkins_url
+        build_url = item.jenkins_build_url.rstrip("/") or jenkins_url
         if "/queue/" in jenkins_url:
-            queue_id = _extract_queue_id(jenkins_url)
+            queue_id = item.jenkins_queue_id or _extract_queue_id(jenkins_url)
+            if queue_id and item.jenkins_queue_id != queue_id:
+                item.jenkins_queue_id = queue_id
+                changed = True
             queue_api_url = f"{jenkins_url}/api/json"
             status_code, queue_data, message = _jenkins_json(queue_api_url, base_url, username, password, timeout, verify_tls)
             if status_code != 200:
@@ -272,11 +292,7 @@ def refresh_jenkins_statuses(db, batch: ReleaseBatch) -> None:
                 if not fallback_build:
                     fallback_status, fallback_build, fallback_message = _find_recent_matching_build(base_url, username, password, timeout, verify_tls, item, batch)
                 if fallback_status == 200 and fallback_build:
-                    build_url = fallback_build.get("url")
-                    if build_url and item.jenkins_queue_url != build_url:
-                        item.jenkins_queue_url = build_url
-                        changed = True
-                    new_status, new_message = _build_status_message(fallback_build)
+                    new_status, new_message = _apply_jenkins_build(item, fallback_build)
                     if item.status != new_status or item.response_message != new_message:
                         item.status = new_status
                         item.response_message = new_message[:4000]
@@ -298,11 +314,7 @@ def refresh_jenkins_statuses(db, batch: ReleaseBatch) -> None:
                 if not fallback_build:
                     fallback_status, fallback_build, _ = _find_recent_matching_build(base_url, username, password, timeout, verify_tls, item, batch)
                 if fallback_status == 200 and fallback_build:
-                    build_url = fallback_build.get("url")
-                    if build_url and item.jenkins_queue_url != build_url:
-                        item.jenkins_queue_url = build_url
-                        changed = True
-                    new_status, new_message = _build_status_message(fallback_build)
+                    new_status, new_message = _apply_jenkins_build(item, fallback_build)
                     if item.status != new_status or item.response_message != new_message:
                         item.status = new_status
                         item.response_message = new_message[:4000]
@@ -319,6 +331,8 @@ def refresh_jenkins_statuses(db, batch: ReleaseBatch) -> None:
             if item.jenkins_queue_url != build_url:
                 item.jenkins_queue_url = build_url
                 changed = True
+            item.jenkins_build_url = build_url
+            item.jenkins_build_number = _extract_build_number(build_url)
         build_api_url = f"{build_url.rstrip('/')}/api/json"
         build_status_code, build_data, build_message = _jenkins_json(build_api_url, base_url, username, password, timeout, verify_tls)
         if build_status_code != 200:
@@ -327,7 +341,7 @@ def refresh_jenkins_statuses(db, batch: ReleaseBatch) -> None:
                 _write_log(db, batch, f"查询 Jenkins 构建状态失败，HTTP {build_status_code or '请求异常'}：{build_message}", "ERROR", item)
                 changed = True
             continue
-        new_status, new_message = _build_status_message(build_data)
+        new_status, new_message = _apply_jenkins_build(item, build_data)
         if item.status != new_status or item.response_message != new_message:
             item.status = new_status
             item.response_message = new_message[:4000]
@@ -442,6 +456,7 @@ def _run_pre_release(batch_id: int) -> None:
             db.commit()
             status_code, queue_url, message = _trigger_job(item.job_name, batch.branch, batch.release_type)
             item.http_status, item.jenkins_queue_url, item.response_message = status_code or None, queue_url, message[:4000]
+            item.jenkins_queue_id = _extract_queue_id(queue_url)
             item.triggered_at = beijing_now()
             if status_code in {200, 201}:
                 item.status = "triggered"
@@ -490,6 +505,7 @@ def _run_prod_release(batch_id: int) -> None:
                     item.deploy_mode = "jenkins"
                     status_code, queue_url, message = _trigger_prod_job(item.job_name, batch.branch, "frontend")
                     item.http_status, item.jenkins_queue_url, item.response_message = status_code or None, queue_url, message[:4000]
+                    item.jenkins_queue_id = _extract_queue_id(queue_url)
                     item.status = "triggered" if status_code in {200, 201} else "failed"
                     item.triggered_at = beijing_now()
                     if item.status == "triggered":
@@ -508,6 +524,7 @@ def _run_prod_release(batch_id: int) -> None:
                         _write_log(db, batch, f"已备份当前镜像：{previous_image}；mall-back 按规则转生产 Jenkins 发布", item=item)
                         status_code, queue_url, message = _trigger_prod_job(item.job_name, batch.branch, "backend")
                         item.http_status, item.jenkins_queue_url, item.response_message = status_code or None, queue_url, message[:4000]
+                        item.jenkins_queue_id = _extract_queue_id(queue_url)
                         item.status = "triggered" if status_code in {200, 201} else "failed"
                         item.triggered_at = beijing_now()
                         if item.status == "triggered":

@@ -26,7 +26,7 @@ def _apply_service_data(item: Application, data: ApplicationServiceCreate | Appl
 
 
 def _item_dict(item: ReleaseItem) -> dict:
-    return {"id": item.id, "job_name": item.job_name, "sequence": item.sequence, "status": item.status, "http_status": item.http_status, "jenkins_queue_url": item.jenkins_queue_url, "response_message": item.response_message, "triggered_at": format_datetime(item.triggered_at), "finished_at": format_datetime(item.finished_at), "deploy_mode": item.deploy_mode, "namespace": item.namespace, "container_name": item.container_name, "previous_image": item.previous_image, "target_image": item.target_image, "rollout_status": item.rollout_status}
+    return {"id": item.id, "job_name": item.job_name, "sequence": item.sequence, "status": item.status, "http_status": item.http_status, "jenkins_queue_url": item.jenkins_queue_url, "jenkins_queue_id": item.jenkins_queue_id, "jenkins_build_number": item.jenkins_build_number, "jenkins_build_url": item.jenkins_build_url, "jenkins_result": item.jenkins_result, "jenkins_building": item.jenkins_building, "response_message": item.response_message, "triggered_at": format_datetime(item.triggered_at), "finished_at": format_datetime(item.finished_at), "deploy_mode": item.deploy_mode, "namespace": item.namespace, "container_name": item.container_name, "previous_image": item.previous_image, "target_image": item.target_image, "rollout_status": item.rollout_status}
 
 
 def _release_result(status: str) -> tuple[str, str]:
