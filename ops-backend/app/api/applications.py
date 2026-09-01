@@ -43,9 +43,12 @@ def _release_result(status: str) -> tuple[str, str]:
 
 def _batch_dict(batch: ReleaseBatch, include_items: bool = False, db: Session | None = None) -> dict:
     data = {"id": batch.id, "environment": batch.environment, "release_type": batch.release_type, "branch": batch.branch, "interval_seconds": batch.interval_seconds, "status": batch.status, "total_count": batch.total_count, "success_count": batch.success_count, "failure_count": batch.failure_count, "triggered_name": batch.triggered_name, "started_at": format_datetime(batch.started_at), "finished_at": format_datetime(batch.finished_at), "create_time": format_datetime(batch.create_time)}
+    if db:
+        items = db.query(ReleaseItem).filter(ReleaseItem.release_batch_id == batch.id).order_by(ReleaseItem.sequence.asc()).all()
+        data["service_names"] = [item.job_name for item in items]
     if include_items and db:
         data["source_content"] = batch.source_content
-        data["items"] = [_item_dict(item) for item in db.query(ReleaseItem).filter(ReleaseItem.release_batch_id == batch.id).order_by(ReleaseItem.sequence.asc()).all()]
+        data["items"] = [_item_dict(item) for item in items]
         data["logs"] = [{"id": log.id, "level": log.level, "message": log.message, "create_time": format_datetime(log.create_time)} for log in db.query(ReleaseLog).filter(ReleaseLog.release_batch_id == batch.id).order_by(ReleaseLog.id.asc()).all()]
     return data
 
@@ -123,7 +126,7 @@ def list_pre_releases(page: int = Query(1, ge=1), page_size: int = Query(20, ge=
     query = db.query(ReleaseBatch).filter(ReleaseBatch.environment == "pre")
     total = query.count()
     batches = query.order_by(ReleaseBatch.id.desc()).offset((page - 1) * page_size).limit(page_size).all()
-    return ApiResponse.ok(data={"total": total, "items": [_batch_dict(batch) for batch in batches]})
+    return ApiResponse.ok(data={"total": total, "items": [_batch_dict(batch, db=db) for batch in batches]})
 
 
 @router.get("/pre-releases/defaults")
@@ -244,7 +247,7 @@ def list_prod_releases(page: int = Query(1, ge=1), page_size: int = Query(20, ge
     query = db.query(ReleaseBatch).filter(ReleaseBatch.environment == "prod")
     total = query.count()
     batches = query.order_by(ReleaseBatch.id.desc()).offset((page - 1) * page_size).limit(page_size).all()
-    return ApiResponse.ok(data={"total": total, "items": [_batch_dict(batch) for batch in batches]})
+    return ApiResponse.ok(data={"total": total, "items": [_batch_dict(batch, db=db) for batch in batches]})
 
 
 @router.get("/prod-releases/defaults")
