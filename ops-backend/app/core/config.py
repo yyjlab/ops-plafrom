@@ -31,6 +31,7 @@ class Settings(BaseSettings):
     # Jenkins credentials are environment-specific and never exposed through APIs or logs.
     jenkins_pre_url: str = ""
     jenkins_pre_username: str = ""
+    jenkins_pre_api_token: str = ""
     jenkins_pre_password: str = ""
     jenkins_pre_timeout_seconds: int = 20
     jenkins_pre_verify_tls: bool = False
@@ -38,6 +39,7 @@ class Settings(BaseSettings):
     jenkins_pre_backend_interval_seconds: int = 20
     jenkins_prod_url: str = ""
     jenkins_prod_username: str = ""
+    jenkins_prod_api_token: str = ""
     jenkins_prod_password: str = ""
     jenkins_prod_timeout_seconds: int = 20
     jenkins_prod_verify_tls: bool = True

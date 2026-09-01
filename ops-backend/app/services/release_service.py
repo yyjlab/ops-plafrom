@@ -45,8 +45,8 @@ def default_interval(release_type: str) -> int:
 
 
 def validate_pre_jenkins_settings() -> None:
-    if not settings.jenkins_pre_url or not settings.jenkins_pre_username or not settings.jenkins_pre_password:
-        raise ValueError("未配置预发 Jenkins 地址、账号或密码")
+    if not settings.jenkins_pre_url or not settings.jenkins_pre_username or not (settings.jenkins_pre_api_token or settings.jenkins_pre_password):
+        raise ValueError("未配置预发 Jenkins 地址、账号或 API Token")
     if not settings.jenkins_pre_url.startswith(("http://", "https://")):
         raise ValueError("JENKINS_PRE_URL 必须以 http:// 或 https:// 开头")
 
@@ -61,8 +61,8 @@ def start_prod_release(batch_id: int) -> None:
 
 def validate_prod_release_settings(release_type: str, jobs: list[str]) -> None:
     if release_type == "frontend" or "mall-back" in jobs:
-        if not settings.jenkins_prod_url or not settings.jenkins_prod_username or not settings.jenkins_prod_password:
-            raise ValueError("未配置生产 Jenkins 地址、账号或密码")
+        if not settings.jenkins_prod_url or not settings.jenkins_prod_username or not (settings.jenkins_prod_api_token or settings.jenkins_prod_password):
+            raise ValueError("未配置生产 Jenkins 地址、账号或 API Token")
         if not settings.jenkins_prod_url.startswith(("http://", "https://")):
             raise ValueError("JENKINS_PROD_URL 必须以 http:// 或 https:// 开头")
     if release_type == "backend":
@@ -77,50 +77,93 @@ def _write_log(db, batch: ReleaseBatch, message: str, level: str = "INFO", item:
     logger.info("Pre release batch=%s%s %s", batch.id, f" job={item.job_name}" if item else "", message)
 
 
-def _job_endpoint(job_name: str) -> str:
-    job_path = "/job/".join(quote(part, safe="") for part in job_name.split("/"))
-    return f"{settings.jenkins_pre_url.rstrip('/')}/job/{job_path}/build"
+def _job_path(job_name: str) -> str:
+    return "/job/".join(quote(part, safe="") for part in job_name.split("/"))
 
 
-def _prod_job_endpoint(job_name: str) -> str:
-    job_path = "/job/".join(quote(part, safe="") for part in job_name.split("/"))
-    return f"{settings.jenkins_prod_url.rstrip('/')}/job/{job_path}/build"
+def _jenkins_opener(verify_tls: bool):
+    return build_opener() if verify_tls else build_opener(HTTPSHandler(context=ssl._create_unverified_context()))
+
+
+def _jenkins_auth_header(username: str, password: str) -> str:
+    authorization = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
+    return f"Basic {authorization}"
+
+
+def _jenkins_crumb(base_url: str, auth_header: str, opener, timeout: int) -> dict[str, str]:
+    request = Request(f"{base_url.rstrip('/')}/crumbIssuer/api/json", method="GET", headers={"Authorization": auth_header})
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            data = json.loads(response.read().decode("utf-8"))
+            field, crumb = data.get("crumbRequestField"), data.get("crumb")
+            return {field: crumb} if field and crumb else {}
+    except HTTPError as exc:
+        if exc.code == 404:
+            return {}
+        logger.warning("Failed to fetch Jenkins crumb: http_status=%s message=%s", exc.code, exc.reason)
+        return {}
+    except (URLError, json.JSONDecodeError) as exc:
+        logger.warning("Failed to fetch Jenkins crumb: %s", exc)
+        return {}
+
+
+def _jenkins_job_endpoint(base_url: str, job_name: str) -> str:
+    return f"{base_url.rstrip('/')}/job/{_job_path(job_name)}/buildWithParameters"
+
+
+def _trigger_jenkins_job(
+    base_url: str,
+    username: str,
+    password: str,
+    timeout: int,
+    verify_tls: bool,
+    job_name: str,
+    parameters: list[dict[str, str]],
+) -> tuple[int, str, str]:
+    payload = urlencode({parameter["name"]: parameter["value"] for parameter in parameters}).encode("utf-8")
+    opener = _jenkins_opener(verify_tls)
+    auth_header = _jenkins_auth_header(username, password)
+    headers = {"Authorization": auth_header, "Content-Type": "application/x-www-form-urlencoded"}
+    headers.update(_jenkins_crumb(base_url, auth_header, opener, timeout))
+    request = Request(_jenkins_job_endpoint(base_url, job_name), data=payload, method="POST", headers=headers)
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            return response.status, response.headers.get("Location", ""), "Jenkins 已接收构建请求"
+    except HTTPError as exc:
+        message = exc.read().decode("utf-8", errors="replace").strip() or str(exc.reason)
+        return exc.code, exc.headers.get("Location", ""), message
+    except URLError as exc:
+        return 0, "", f"Jenkins 请求异常：{exc.reason}"
 
 
 def _trigger_job(job_name: str, branch: str, release_type: str) -> tuple[int, str, str]:
     parameters = [{"name": "branch", "value": branch}]
     if release_type == "backend" and job_name == "mall-back":
         parameters.append({"name": "env", "value": "PRE"})
-    payload = urlencode({"json": json.dumps({"parameter": parameters})}).encode("utf-8")
-    authorization = base64.b64encode(f"{settings.jenkins_pre_username}:{settings.jenkins_pre_password}".encode("utf-8")).decode("ascii")
-    request = Request(_job_endpoint(job_name), data=payload, method="POST", headers={"Authorization": f"Basic {authorization}", "Content-Type": "application/x-www-form-urlencoded"})
-    opener = build_opener() if settings.jenkins_pre_verify_tls else build_opener(HTTPSHandler(context=ssl._create_unverified_context()))
-    try:
-        with opener.open(request, timeout=settings.jenkins_pre_timeout_seconds) as response:
-            return response.status, response.headers.get("Location", ""), "Jenkins 已接收构建请求"
-    except HTTPError as exc:
-        message = exc.read().decode("utf-8", errors="replace").strip() or str(exc.reason)
-        return exc.code, exc.headers.get("Location", ""), message
-    except URLError as exc:
-        return 0, "", f"Jenkins 请求异常：{exc.reason}"
+    return _trigger_jenkins_job(
+        settings.jenkins_pre_url,
+        settings.jenkins_pre_username,
+        settings.jenkins_pre_api_token or settings.jenkins_pre_password,
+        settings.jenkins_pre_timeout_seconds,
+        settings.jenkins_pre_verify_tls,
+        job_name,
+        parameters,
+    )
 
 
 def _trigger_prod_job(job_name: str, branch: str, release_type: str) -> tuple[int, str, str]:
     parameters = [{"name": "branch", "value": branch}]
     if release_type == "backend" and job_name == "mall-back":
         parameters.append({"name": "env", "value": "PROD"})
-    payload = urlencode({"json": json.dumps({"parameter": parameters})}).encode("utf-8")
-    authorization = base64.b64encode(f"{settings.jenkins_prod_username}:{settings.jenkins_prod_password}".encode("utf-8")).decode("ascii")
-    request = Request(_prod_job_endpoint(job_name), data=payload, method="POST", headers={"Authorization": f"Basic {authorization}", "Content-Type": "application/x-www-form-urlencoded"})
-    opener = build_opener() if settings.jenkins_prod_verify_tls else build_opener(HTTPSHandler(context=ssl._create_unverified_context()))
-    try:
-        with opener.open(request, timeout=settings.jenkins_prod_timeout_seconds) as response:
-            return response.status, response.headers.get("Location", ""), "Jenkins 已接收构建请求"
-    except HTTPError as exc:
-        message = exc.read().decode("utf-8", errors="replace").strip() or str(exc.reason)
-        return exc.code, exc.headers.get("Location", ""), message
-    except URLError as exc:
-        return 0, "", f"Jenkins 请求异常：{exc.reason}"
+    return _trigger_jenkins_job(
+        settings.jenkins_prod_url,
+        settings.jenkins_prod_username,
+        settings.jenkins_prod_api_token or settings.jenkins_prod_password,
+        settings.jenkins_prod_timeout_seconds,
+        settings.jenkins_prod_verify_tls,
+        job_name,
+        parameters,
+    )
 
 
 def _latest_swr_image(repository: str) -> str:
