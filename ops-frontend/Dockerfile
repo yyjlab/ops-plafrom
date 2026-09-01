@@ -2,6 +2,7 @@
 FROM swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/node:16-alpine AS builder
 WORKDIR /app
 COPY ops-frontend/package*.json ./
+RUN npm config set registry https://registry.npmmirror.com
 RUN npm ci --prefer-offline
 COPY ops-frontend/ .
 RUN npm run build:prod
