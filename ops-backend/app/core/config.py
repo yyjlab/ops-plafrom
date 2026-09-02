@@ -76,6 +76,14 @@ class Settings(BaseSettings):
     operation_log_retention_days: int = 31
     operation_log_cleanup_enabled: bool = True
 
+    # Production RabbitMQ Management API. Credentials stay in environment variables.
+    rabbitmq_management_url: str = ""
+    rabbitmq_username: str = ""
+    rabbitmq_password: str = ""
+    rabbitmq_vhost: str = "/"
+    rabbitmq_timeout_seconds: int = 15
+    mq_publish_retention_days: int = 30
+
     model_config = SettingsConfigDict(
         # Resolve from the backend project, not the shell working directory.
         # This keeps ``python manage.py`` and ``python ops-backend/manage.py``

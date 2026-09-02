@@ -54,6 +54,12 @@ export const asyncRoutes = [
     ]
   },
   {
+    path: '/tools', component: Layout, name: 'ApplicationTools', redirect: '/tools/mq-publish', alwaysShow: true,
+    meta: { title: '应用工具', icon: 'tool', roles: adminOnly }, children: [
+      { path: 'mq-publish', name: 'MQPublish', component: () => import('@/views/tools/MQPublish'), meta: { title: 'MQ 消息批量投递', icon: 'mq', roles: adminOnly }}
+    ]
+  },
+  {
     path: '/system', component: Layout, name: 'System', redirect: '/system/users', alwaysShow: true,
     meta: { title: '系统管理', icon: 'manage', roles: adminOnly }, children: [
       { path: 'config', name: 'SystemConfig', component: () => import('@/views/system/SystemConfig'), meta: { title: '系统配置', icon: 'manage', roles: adminOnly }},

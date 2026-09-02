@@ -280,3 +280,48 @@ CREATE TABLE IF NOT EXISTS `idle_server_discovery` (
   KEY `idx_idle_server_status` (`status`),
   KEY `idx_idle_server_server` (`server_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='闲置主机发现记录';
+
+CREATE TABLE IF NOT EXISTS `mq_publish_batch` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `exchange_name` VARCHAR(200) NOT NULL DEFAULT 'amq.default',
+  `routing_key` VARCHAR(500) NOT NULL,
+  `headers_json` TEXT NOT NULL,
+  `payload_mode` VARCHAR(20) NOT NULL DEFAULT 'raw',
+  `message_template` TEXT NOT NULL,
+  `interval_milliseconds` INT NOT NULL DEFAULT 500,
+  `delivery_mode` INT NOT NULL DEFAULT 2,
+  `status` VARCHAR(20) NOT NULL DEFAULT 'queued',
+  `total_count` INT NOT NULL DEFAULT 0,
+  `success_count` INT NOT NULL DEFAULT 0,
+  `failure_count` INT NOT NULL DEFAULT 0,
+  `created_by` BIGINT DEFAULT NULL,
+  `created_name` VARCHAR(50) NOT NULL DEFAULT '',
+  `started_at` DATETIME DEFAULT NULL,
+  `finished_at` DATETIME DEFAULT NULL,
+  `create_user` BIGINT DEFAULT NULL,
+  `create_time` DATETIME DEFAULT CURRENT_TIMESTAMP,
+  `update_user` BIGINT DEFAULT NULL,
+  `update_time` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `idx_mq_publish_batch_status` (`status`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='MQ消息批量投递批次';
+
+CREATE TABLE IF NOT EXISTS `mq_publish_item` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `batch_id` BIGINT NOT NULL,
+  `sequence` INT NOT NULL,
+  `payload_encrypted` TEXT NOT NULL,
+  `payload_hash` VARCHAR(64) NOT NULL,
+  `status` VARCHAR(20) NOT NULL DEFAULT 'queued',
+  `http_status` INT DEFAULT NULL,
+  `routed` TINYINT DEFAULT NULL,
+  `response_message` TEXT NOT NULL,
+  `finished_at` DATETIME DEFAULT NULL,
+  `create_user` BIGINT DEFAULT NULL,
+  `create_time` DATETIME DEFAULT CURRENT_TIMESTAMP,
+  `update_user` BIGINT DEFAULT NULL,
+  `update_time` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `idx_mq_publish_item_batch` (`batch_id`),
+  KEY `idx_mq_publish_item_status` (`status`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='MQ消息批量投递明细';
