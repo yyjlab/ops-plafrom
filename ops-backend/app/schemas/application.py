@@ -1,3 +1,4 @@
+from typing import Literal
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field, field_validator
@@ -27,6 +28,19 @@ class ApplicationServiceCreate(ApplicationServiceBase):
 
 class ApplicationServiceUpdate(ApplicationServiceBase):
     pass
+
+
+class ReleaseServiceTemplateCreate(BaseModel):
+    release_type: Literal["frontend", "backend"]
+    service_name: str = Field(min_length=1, max_length=200)
+
+    @field_validator("service_name")
+    @classmethod
+    def normalize_service_name(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("服务名称不能为空")
+        return value
 
 
 class PreReleaseCreate(BaseModel):

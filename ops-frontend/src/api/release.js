@@ -18,3 +18,5 @@ export const createProdRelease = data => request({ url: '/api/v1/prod-releases',
 export const getReleaseDashboard = params => request({ url: '/api/v1/release-dashboard', method: 'get', params })
 export const getBackendServiceStatus = params => request({ url: '/api/v1/backend-service-status', method: 'get', params })
 export const getBackendServicePods = params => request({ url: '/api/v1/backend-service-status/pods', method: 'get', params })
+export const getReleaseServiceTemplates = params => request({ url: '/api/v1/release-service-templates', method: 'get', params })
+export const createReleaseServiceTemplate = data => request({ url: '/api/v1/release-service-templates', method: 'post', data })

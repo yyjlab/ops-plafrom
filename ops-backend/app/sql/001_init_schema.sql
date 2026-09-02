@@ -78,6 +78,20 @@ CREATE TABLE IF NOT EXISTS `application` (
   KEY `idx_application_deleted_name` (`is_deleted`, `name`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='应用服务台账';
 
+CREATE TABLE IF NOT EXISTS `release_service_template` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT COMMENT '主键',
+  `release_type` VARCHAR(20) NOT NULL COMMENT '发布类型：frontend前端、backend后端',
+  `service_name` VARCHAR(200) NOT NULL COMMENT '服务名称或 Jenkins Job 名称',
+  `sort_order` INT NOT NULL DEFAULT 0 COMMENT '模板内发布顺序',
+  `create_user` BIGINT DEFAULT NULL COMMENT '创建人',
+  `create_time` DATETIME DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+  `update_user` BIGINT DEFAULT NULL COMMENT '更新人',
+  `update_time` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_release_service_template_type_name` (`release_type`, `service_name`),
+  KEY `idx_release_service_template_type` (`release_type`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='发布服务模板';
+
 CREATE TABLE IF NOT EXISTS `release_batch` (
   `id` BIGINT NOT NULL AUTO_INCREMENT COMMENT '发布批次主键',
   `batch_no` VARCHAR(20) DEFAULT NULL COMMENT '展示批次号，格式 yyyyMMddHH-序号',

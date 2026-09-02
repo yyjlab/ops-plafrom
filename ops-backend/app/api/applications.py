@@ -8,8 +8,8 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.deps import get_current_user, get_db, require_system_admin
 from app.core.timezone import beijing_now, format_datetime
-from app.models.application import Application, ReleaseBatch, ReleaseItem, ReleaseLog
-from app.schemas.application import ApplicationServiceCreate, ApplicationServiceUpdate, PreReleaseCreate
+from app.models.application import Application, ReleaseBatch, ReleaseItem, ReleaseLog, ReleaseServiceTemplate
+from app.schemas.application import ApplicationServiceCreate, ApplicationServiceUpdate, PreReleaseCreate, ReleaseServiceTemplateCreate
 from app.schemas.common import ApiResponse
 from app.services.release_service import default_interval, get_jenkins_console_tail, parse_jobs, precheck_release, refresh_jenkins_statuses, request_prod_release_stop, start_pre_release, start_prod_release, validate_pre_jenkins_settings, validate_prod_release_settings
 from app.services.release_status_service import ReleaseStatusService
@@ -24,6 +24,16 @@ def _service_dict(item: Application) -> dict:
 def _apply_service_data(item: Application, data: ApplicationServiceCreate | ApplicationServiceUpdate) -> None:
     item.name, item.project_name, item.project_owner, item.project_group = data.service_name.strip(), data.project_name.strip(), data.project_owner.strip(), data.project_group.strip()
     item.repository_url, item.jenkins_url, item.description = data.repository_url, data.jenkins_url, data.remark.strip()
+
+
+def _release_service_template_dict(item: ReleaseServiceTemplate) -> dict:
+    return {
+        "id": item.id,
+        "release_type": item.release_type,
+        "service_name": item.service_name,
+        "sort_order": item.sort_order,
+        "create_time": format_datetime(item.create_time),
+    }
 
 
 def _item_dict(item: ReleaseItem) -> dict:
@@ -110,6 +120,56 @@ def list_application_service_groups(db: Session = Depends(get_db), _=Depends(get
         .all()
     )
     return ApiResponse.ok(data=[row[0] for row in rows])
+
+
+@router.get("/release-service-templates")
+def list_release_service_templates(
+    release_type: str = Query("", pattern="^(|frontend|backend)$"),
+    db: Session = Depends(get_db),
+    _=Depends(require_system_admin),
+):
+    query = db.query(ReleaseServiceTemplate)
+    if release_type:
+        query = query.filter(ReleaseServiceTemplate.release_type == release_type)
+    items = query.order_by(
+        ReleaseServiceTemplate.release_type.asc(),
+        ReleaseServiceTemplate.sort_order.asc(),
+        ReleaseServiceTemplate.id.asc(),
+    ).all()
+    return ApiResponse.ok(data=[_release_service_template_dict(item) for item in items])
+
+
+@router.post("/release-service-templates")
+def create_release_service_template(
+    data: ReleaseServiceTemplateCreate,
+    db: Session = Depends(get_db),
+    current_user=Depends(require_system_admin),
+):
+    if db.query(ReleaseServiceTemplate).filter(
+        ReleaseServiceTemplate.release_type == data.release_type,
+        ReleaseServiceTemplate.service_name == data.service_name,
+    ).first():
+        return ApiResponse.error("该发布类型下的服务名称已存在")
+    item = ReleaseServiceTemplate(
+        release_type=data.release_type,
+        service_name=data.service_name,
+        sort_order=(
+            db.query(func.max(ReleaseServiceTemplate.sort_order))
+            .filter(ReleaseServiceTemplate.release_type == data.release_type)
+            .scalar()
+            or 0
+        ) + 1,
+        create_user=current_user.id,
+        update_user=current_user.id,
+    )
+    db.add(item)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        return ApiResponse.error("该发布类型下的服务名称已存在")
+    db.refresh(item)
+    return ApiResponse.ok(data=_release_service_template_dict(item), msg="发布服务已加入模板")
 
 
 @router.post("/application-services")

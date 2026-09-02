@@ -9,7 +9,7 @@
           <el-form-item label="发布分支"><el-input v-model.trim="form.branch" /></el-form-item>
           <el-form-item label="触发间隔（秒）"><el-input-number v-model="form.interval_seconds" :min="0" :max="600" controls-position="right" /></el-form-item>
         </div>
-        <el-form-item><template slot="label">应用服务 <el-button type="text" class="help-button" icon="el-icon-question" @click="helpVisible = true" /></template><div class="template-actions"><el-button icon="el-icon-document-copy" @click="fillServiceTemplate">填入{{ typeLabel(form.release_type) }}模板</el-button><el-button icon="el-icon-plus" @click="openServicePicker">选择服务</el-button></div><el-input v-model="form.jobs_content" type="textarea" :rows="11" resize="vertical" placeholder="一行一个 Jenkins Job，可直接粘贴；空行和以 # 开头的注释行会自动忽略" /><div class="input-hint">已识别 {{ parsedJobs.length }} 个服务{{ duplicateCount ? `，已自动忽略 ${duplicateCount} 个重复项` : '' }}</div></el-form-item>
+        <el-form-item><template slot="label">应用服务 <el-button type="text" class="help-button" icon="el-icon-question" @click="helpVisible = true" /></template><div class="template-actions"><el-button icon="el-icon-document-copy" @click="fillServiceTemplate">填入{{ typeLabel(form.release_type) }}模板</el-button><el-button icon="el-icon-plus" @click="openServicePicker">选择服务</el-button><el-button icon="el-icon-circle-plus-outline" @click="addServiceTemplate">新增服务</el-button></div><el-input v-model="form.jobs_content" type="textarea" :rows="11" resize="vertical" placeholder="一行一个 Jenkins Job，可直接粘贴；空行和以 # 开头的注释行会自动忽略" /><div class="input-hint">已识别 {{ parsedJobs.length }} 个服务{{ duplicateCount ? `，已自动忽略 ${duplicateCount} 个重复项` : '' }}</div></el-form-item>
         <div class="release-actions"><el-button icon="el-icon-check" :loading="checking" :disabled="!parsedJobs.length" @click="precheck">发布前检查</el-button><el-button type="primary" icon="el-icon-s-promotion" :loading="submitting" :disabled="!parsedJobs.length" @click="submit">发布到预发环境</el-button></div>
       </el-form>
     </section>
@@ -30,31 +30,28 @@
 
 <script>
 import Pagination from '@/components/Pagination'
-import { createPreRelease, getPreRelease, getPreReleaseDefaults, getPreReleases, getPreReleaseJenkinsConsole, precheckPreRelease, refreshPreReleaseJenkinsStatus } from '@/api/release'
-
-const serviceTemplates = {
-  backend: ['recovery-support', 'recovery-price', 'recovery-price-manage', 'recovery-funds', 'recovery-customer-user', 'recovery-express', 'recovery-work-order', 'recovery-storage', 'recovery-market', 'recovery-bid', 'mall-back', 'recovery-delivery', 'recovery-perform-gateway', 'recovery-order', 'recovery-operation', 'recovery-manage', 'recovery-pdd-gateway', 'recovery-pdd-gw-manage', 'recovery-channel-gateway', 'recovery-report', 'recovery-back-zuul', 'recovery-zuul', 'recovery-partner-gateway', 'rechub-admin-front', 'rechub-server-back', 'open-platform-front', 'open-platform-back'],
-  frontend: ['fe-recovery-service-manage', 'fe-recovery-order-manage', 'fe-recovery-basics-manage', 'fe-recovery-storage-manage', 'fe-recovery-payment-manage', 'fe-recovery-sale-manage', 'fe-recovery-operate-manage', 'fe-recovery-price-manage', 'fe-recovery-taro', 'fe-recovery-quality-h5', 'fe-recovery-store-app', 'fe-recovery-m-vivo-m', 'fe-recovery-vivo', 'fe-recovery-fulfill-app', 'fe-recovery-flutter-mapp', 'fe-recovery-official-website', 'fe-recovery-partner-manage']
-}
+import { createPreRelease, createReleaseServiceTemplate, getPreRelease, getPreReleaseDefaults, getPreReleases, getPreReleaseJenkinsConsole, getReleaseServiceTemplates, precheckPreRelease, refreshPreReleaseJenkinsStatus } from '@/api/release'
 
 export default {
   components: { Pagination },
-  data() { return { loading: false, submitting: false, checking: false, helpVisible: false, servicePickerVisible: false, serviceKeyword: '', selectedServices: [], precheckVisible: false, precheckResult: null, consoleVisible: false, consoleLoading: false, consoleTitle: 'Jenkins 控制台日志', consoleText: '', detailLoading: false, detailVisible: false, detailAutoRefreshStopped: false, items: [], total: 0, refreshTimer: null, detailRefreshTimer: null, detailRefreshStartedAt: 0, defaults: { frontend_interval_seconds: 60, backend_interval_seconds: 20 }, query: { page: 1, limit: 20 }, form: { release_type: 'backend', branch: 'origin/master', interval_seconds: 20, jobs_content: '' }, detail: {}} },
+  data() { return { loading: false, submitting: false, checking: false, helpVisible: false, servicePickerVisible: false, serviceKeyword: '', selectedServices: [], serviceTemplates: { backend: [], frontend: [] }, precheckVisible: false, precheckResult: null, consoleVisible: false, consoleLoading: false, consoleTitle: 'Jenkins 控制台日志', consoleText: '', detailLoading: false, detailVisible: false, detailAutoRefreshStopped: false, items: [], total: 0, refreshTimer: null, detailRefreshTimer: null, detailRefreshStartedAt: 0, defaults: { frontend_interval_seconds: 60, backend_interval_seconds: 20 }, query: { page: 1, limit: 20 }, form: { release_type: 'backend', branch: 'origin/master', interval_seconds: 20, jobs_content: '' }, detail: {}} },
   computed: {
     parsedJobs() { return [...new Set(this.form.jobs_content.split(/\r?\n/).map(item => item.trim()).filter(item => item && !item.startsWith('#')))] },
     duplicateCount() { const raw = this.form.jobs_content.split(/\r?\n/).map(item => item.trim()).filter(item => item && !item.startsWith('#')); return raw.length - this.parsedJobs.length },
     formattedLogs() { return (this.detail.logs || []).map(log => `[${log.create_time}] [${log.level}] ${log.message}`).join('\n') || '暂无执行日志' },
     precheckRows() { return ((this.precheckResult && this.precheckResult.items) || []).flatMap(item => (item.checks || []).map(check => ({ service: item.name, target: item.target, check: check.name, ok: check.ok, message: check.message }))) },
-    filteredServiceTemplates() { const keyword = this.serviceKeyword.toLowerCase(); return serviceTemplates[this.form.release_type].filter(name => !keyword || name.toLowerCase().includes(keyword)) }
+    filteredServiceTemplates() { const keyword = this.serviceKeyword.toLowerCase(); return this.serviceTemplates[this.form.release_type].filter(name => !keyword || name.toLowerCase().includes(keyword)) }
   },
-  created() { this.loadDefaults(); this.load() }, beforeDestroy() { clearTimeout(this.refreshTimer); this.stopDetailRefresh() },
+  created() { this.loadServiceTemplates(); this.loadDefaults(); this.load() }, beforeDestroy() { clearTimeout(this.refreshTimer); this.stopDetailRefresh() },
   methods: {
+    loadServiceTemplates() { return getReleaseServiceTemplates().then(res => { const templates = { backend: [], frontend: [] }; (res.data || []).forEach(item => { if (templates[item.release_type]) templates[item.release_type].push(item.service_name) }); this.serviceTemplates = templates }) },
     loadDefaults() { getPreReleaseDefaults().then(res => { this.defaults = res.data; this.form.branch = res.data.branch; this.changeReleaseType(this.form.release_type) }) },
     load() { this.loading = true; getPreReleases({ page: this.query.page, page_size: this.query.limit }).then(res => { this.items = res.data.items || []; this.total = res.data.total || 0; this.scheduleRefresh() }).finally(() => { this.loading = false }) },
     scheduleRefresh() { clearTimeout(this.refreshTimer); if (this.items.some(item => ['queued', 'running'].includes(item.status))) this.refreshTimer = setTimeout(this.load, 30000) },
     changeReleaseType(type) { this.form.interval_seconds = type === 'frontend' ? this.defaults.frontend_interval_seconds : this.defaults.backend_interval_seconds; this.form.jobs_content = ''; this.selectedServices = [] },
-    fillServiceTemplate() { this.form.jobs_content = serviceTemplates[this.form.release_type].join('\n') },
-    openServicePicker() { this.serviceKeyword = ''; this.selectedServices = this.parsedJobs.filter(name => serviceTemplates[this.form.release_type].includes(name)); this.servicePickerVisible = true },
+    fillServiceTemplate() { this.form.jobs_content = this.serviceTemplates[this.form.release_type].join('\n') },
+    openServicePicker() { this.serviceKeyword = ''; this.selectedServices = this.parsedJobs.filter(name => this.serviceTemplates[this.form.release_type].includes(name)); this.servicePickerVisible = true },
+    addServiceTemplate() { this.$prompt(`输入要加入${this.typeLabel(this.form.release_type)}模板的服务名称`, '新增发布服务', { confirmButtonText: '新增', cancelButtonText: '取消', inputPlaceholder: '例如 recovery-new-service', inputValidator: value => (value && value.trim() ? true : '请输入服务名称') }).then(({ value }) => createReleaseServiceTemplate({ release_type: this.form.release_type, service_name: value.trim() })).then(() => this.loadServiceTemplates()).then(() => this.$message.success('服务已加入模板')).catch(() => {}) },
     appendSelectedServices() { const merged = [...new Set([...this.parsedJobs, ...this.selectedServices])]; this.form.jobs_content = merged.join('\n'); this.servicePickerVisible = false },
     replaceWithSelectedServices() { this.form.jobs_content = this.selectedServices.join('\n'); this.servicePickerVisible = false },
     showJenkinsConsole(row) { this.consoleVisible = true; this.consoleLoading = true; this.consoleTitle = `${row.job_name} ${row.jenkins_build_number ? `#${row.jenkins_build_number}` : ''} 控制台日志`; this.consoleText = ''; getPreReleaseJenkinsConsole(row.id).then(res => { const data = res.data || {}; this.consoleTitle = `${data.job_name || row.job_name} ${data.build_number ? `#${data.build_number}` : ''} 控制台日志`; this.consoleText = data.console || '暂无日志内容' }).finally(() => { this.consoleLoading = false }) },

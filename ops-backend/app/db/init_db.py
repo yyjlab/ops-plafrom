@@ -19,6 +19,7 @@ def init_db() -> None:
 
 def _seed_data(db: Session) -> None:
     from app.models.user import Role, User
+    from app.services.release_template_service import seed_release_service_templates
 
     default_roles = [
         ("system_admin", "系统管理员 - 拥有全部模块与操作权限"),
@@ -30,6 +31,9 @@ def _seed_data(db: Session) -> None:
             db.add(Role(name=name, description=desc))
         elif role.description != desc:
             role.description = desc
+    db.commit()
+
+    seed_release_service_templates(db)
     db.commit()
 
     from app.core.config import settings

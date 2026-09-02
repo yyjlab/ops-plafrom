@@ -1,4 +1,4 @@
-from sqlalchemy import BigInteger, Column, DateTime, Integer, String, Text
+from sqlalchemy import BigInteger, Column, DateTime, Integer, String, Text, UniqueConstraint
 
 from app.db.session import Base
 from app.models.base import AuditColumns
@@ -18,6 +18,20 @@ class Application(AuditColumns, Base):
     is_deleted = Column(Integer, nullable=False, default=0, index=True)
     delete_user = Column(BigInteger, nullable=True, comment="删除人")
     delete_time = Column(DateTime, nullable=True, comment="删除时间")
+
+
+class ReleaseServiceTemplate(AuditColumns, Base):
+    """Selectable release service names maintained by platform administrators."""
+
+    __tablename__ = "release_service_template"
+    __table_args__ = (
+        UniqueConstraint("release_type", "service_name", name="uk_release_service_template_type_name"),
+    )
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    release_type = Column(String(20), nullable=False, index=True, comment="frontend/backend")
+    service_name = Column(String(200), nullable=False)
+    sort_order = Column(Integer, nullable=False, default=0, comment="模板内发布顺序")
 
 
 class ReleaseBatch(AuditColumns, Base):
