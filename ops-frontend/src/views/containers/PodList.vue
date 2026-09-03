@@ -12,10 +12,10 @@
       <el-table-column label="状态" width="110"><template slot-scope="{ row }"><el-tag :type="statusType(row.status)" size="small">{{ row.status }}</el-tag></template></el-table-column>
       <el-table-column prop="restart_count" label="重启次数" width="100" align="center" />
       <el-table-column label="节点 IP" width="150"><template slot-scope="{ row }">{{ row.node_ip || row.node || '-' }}</template></el-table-column>
-      <el-table-column prop="images" label="镜像" min-width="300" show-overflow-tooltip><template slot-scope="{ row }">{{ (row.images || []).join(', ') }}</template></el-table-column>
       <el-table-column prop="cpu_resources" label="CPU Request / Limit" min-width="190" show-overflow-tooltip />
       <el-table-column prop="memory_resources" label="内存 Request / Limit" min-width="190" show-overflow-tooltip />
       <el-table-column prop="running_time" label="运行时长" width="110" />
+      <el-table-column prop="images" label="镜像" min-width="300" show-overflow-tooltip><template slot-scope="{ row }">{{ (row.images || []).join(', ') }}</template></el-table-column>
       <el-table-column label="操作" width="90" fixed="right" align="center"><template slot-scope="{ row }"><el-button type="text" icon="el-icon-document" @click="openLogs(row)">日志</el-button></template></el-table-column>
     </el-table>
     <pagination v-show="items.length" :total="items.length" :page.sync="query.page" :limit.sync="query.limit" @pagination="handlePagination" />
