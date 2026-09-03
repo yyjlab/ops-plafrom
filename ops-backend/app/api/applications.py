@@ -54,8 +54,35 @@ def _release_result(status: str) -> tuple[str, str]:
     return labels.get(status, (status or "未知", "info"))
 
 
+def _format_release_duration(seconds: int) -> str:
+    if seconds < 60:
+        return f"{seconds} 秒"
+    minutes, seconds = divmod(seconds, 60)
+    if minutes < 60:
+        return f"{minutes} 分 {seconds} 秒"
+    hours, minutes = divmod(minutes, 60)
+    if hours < 24:
+        return f"{hours} 小时 {minutes} 分"
+    days, hours = divmod(hours, 24)
+    return f"{days} 天 {hours} 小时"
+
+
+def _release_duration(batch: ReleaseBatch) -> tuple[int | None, str]:
+    if not batch.create_time:
+        return None, "-"
+    if batch.finished_at:
+        end_time = batch.finished_at
+    elif batch.status in {"queued", "running", "stopping"}:
+        end_time = beijing_now()
+    else:
+        return None, "-"
+    seconds = max(0, int((end_time - batch.create_time).total_seconds()))
+    return seconds, _format_release_duration(seconds)
+
+
 def _batch_dict(batch: ReleaseBatch, include_items: bool = False, db: Session | None = None) -> dict:
-    data = {"id": batch.id, "batch_no": batch.batch_no or str(batch.id), "environment": batch.environment, "release_type": batch.release_type, "branch": batch.branch, "interval_seconds": batch.interval_seconds, "status": batch.status, "total_count": batch.total_count, "success_count": batch.success_count, "failure_count": batch.failure_count, "triggered_name": batch.triggered_name, "started_at": format_datetime(batch.started_at), "finished_at": format_datetime(batch.finished_at), "create_time": format_datetime(batch.create_time)}
+    duration_seconds, duration_label = _release_duration(batch)
+    data = {"id": batch.id, "batch_no": batch.batch_no or str(batch.id), "environment": batch.environment, "release_type": batch.release_type, "branch": batch.branch, "interval_seconds": batch.interval_seconds, "status": batch.status, "total_count": batch.total_count, "success_count": batch.success_count, "failure_count": batch.failure_count, "triggered_name": batch.triggered_name, "started_at": format_datetime(batch.started_at), "finished_at": format_datetime(batch.finished_at), "create_time": format_datetime(batch.create_time), "duration_seconds": duration_seconds, "duration_label": duration_label}
     if db:
         items = db.query(ReleaseItem).filter(ReleaseItem.release_batch_id == batch.id).order_by(ReleaseItem.sequence.asc()).all()
         data["service_names"] = [item.job_name for item in items]
