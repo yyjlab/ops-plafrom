@@ -258,7 +258,7 @@ def delete_application_service(application_id: int, db: Session = Depends(get_db
 
 
 @router.get("/pre-releases")
-def list_pre_releases(page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100), db: Session = Depends(get_db), _=Depends(require_system_admin)):
+def list_pre_releases(page: int = Query(1, ge=1), page_size: int = Query(10, ge=1, le=100), db: Session = Depends(get_db), _=Depends(require_system_admin)):
     query = db.query(ReleaseBatch).filter(ReleaseBatch.environment == "pre")
     total = query.count()
     batches = query.order_by(ReleaseBatch.id.desc()).offset((page - 1) * page_size).limit(page_size).all()
@@ -429,7 +429,7 @@ def backend_service_pods(
 
 
 @router.get("/prod-releases")
-def list_prod_releases(page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100), db: Session = Depends(get_db), _=Depends(require_system_admin)):
+def list_prod_releases(page: int = Query(1, ge=1), page_size: int = Query(10, ge=1, le=100), db: Session = Depends(get_db), _=Depends(require_system_admin)):
     query = db.query(ReleaseBatch).filter(ReleaseBatch.environment == "prod")
     total = query.count()
     batches = query.order_by(ReleaseBatch.id.desc()).offset((page - 1) * page_size).limit(page_size).all()

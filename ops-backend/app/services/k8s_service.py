@@ -209,6 +209,7 @@ class K8sService:
                 "restart_count": restarts,
                 "image": main_container.image,
                 "reason": reason,
+                "containers": [container.name for container in (pod.spec.containers or [])],
             })
 
         desired = deployment.spec.replicas if deployment.spec.replicas is not None else 1

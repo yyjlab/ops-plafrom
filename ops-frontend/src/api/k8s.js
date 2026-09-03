@@ -5,5 +5,6 @@ export const getPods = (environment, params) => request({ url: `/api/v1/containe
 export const getPodLogs = (environment, podName, params) => request({
   url: `/api/v1/containers/${environment}/pods/${encodeURIComponent(podName)}/logs`,
   method: 'get',
-  params
+  params,
+  timeout: 35000
 })
