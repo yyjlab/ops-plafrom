@@ -7,13 +7,13 @@ import re
 import ssl
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urljoin
 from urllib.request import HTTPSHandler, Request, build_opener
 
 from app.core.config import settings
-from app.core.timezone import beijing_now
+from app.core.timezone import BEIJING_TZ, beijing_now
 from app.db.session import SessionLocal
 from app.models.application import ReleaseBatch, ReleaseItem, ReleaseLog
 from app.services.k8s_service import HAS_K8S, K8sService, deployment_label_selector
@@ -198,22 +198,23 @@ def _recalculate_batch_status(db, batch: ReleaseBatch) -> None:
     batch.success_count = sum(1 for item in all_items if item.status == "success")
     batch.failure_count = sum(1 for item in all_items if item.status == "failed")
     has_active_items = any(item.status in {"queued", "triggering", "triggered", "running", "rolling"} for item in all_items)
+    completed_at = max((item.finished_at for item in all_items if item.finished_at), default=beijing_now())
     if batch.status == "stopping":
         if has_active_items:
             return
         batch.status = "stopped"
-        batch.finished_at = batch.finished_at or beijing_now()
+        batch.finished_at = completed_at
     elif has_active_items:
         batch.status = "running"
     elif batch.failure_count == 0:
         batch.status = "success"
-        batch.finished_at = batch.finished_at or beijing_now()
+        batch.finished_at = completed_at
     elif batch.success_count:
         batch.status = "partial"
-        batch.finished_at = batch.finished_at or beijing_now()
+        batch.finished_at = completed_at
     else:
         batch.status = "failed"
-        batch.finished_at = batch.finished_at or beijing_now()
+        batch.finished_at = completed_at
 
 
 def request_prod_release_stop(db, batch: ReleaseBatch, user_id: int) -> int:
@@ -297,6 +298,22 @@ def _apply_jenkins_build(item: ReleaseItem, build: dict) -> tuple[str, str]:
     return _build_status_message(build)
 
 
+def _jenkins_build_finished_at(build: dict) -> datetime:
+    """Use Jenkins' own start timestamp and elapsed duration as the completion time."""
+    try:
+        started_at_ms = int(build.get("timestamp"))
+        duration_ms = max(0, int(build.get("duration")))
+        if started_at_ms <= 0:
+            raise ValueError("invalid Jenkins build timestamp")
+        return datetime.fromtimestamp(
+            (started_at_ms + duration_ms) / 1000,
+            tz=timezone.utc,
+        ).astimezone(BEIJING_TZ).replace(tzinfo=None)
+    except (TypeError, ValueError, OSError, OverflowError):
+        logger.warning("Jenkins build is missing a usable timestamp or duration; using observation time")
+        return beijing_now()
+
+
 def _find_build_by_queue_id(base_url: str, username: str, password: str, timeout: int, verify_tls: bool, job_name: str, queue_id: int | None) -> tuple[int, dict, str]:
     if queue_id is None:
         return 0, {}, ""
@@ -333,14 +350,16 @@ def _find_recent_matching_build(base_url: str, username: str, password: str, tim
     return 0, {}, ""
 
 
-def refresh_jenkins_statuses(db, batch: ReleaseBatch) -> None:
+def refresh_jenkins_statuses(db, batch: ReleaseBatch, refresh_finished: bool = False) -> None:
     base_url, username, password, timeout, verify_tls = _jenkins_settings_for_batch(batch)
     if not base_url or not username or not password:
         return
     items = db.query(ReleaseItem).filter(ReleaseItem.release_batch_id == batch.id, ReleaseItem.deploy_mode == "jenkins", ReleaseItem.jenkins_queue_url != "").order_by(ReleaseItem.sequence.asc()).all()
     changed = False
     for item in items:
-        if item.status in {"success", "failed"} and item.response_message.startswith("Jenkins 构建"):
+        if item.status in {"success", "failed"} and item.response_message.startswith("Jenkins 构建") and (
+            not refresh_finished or batch.status in {"queued", "running", "stopping"}
+        ):
             continue
         jenkins_url = item.jenkins_queue_url.rstrip("/")
         build_url = item.jenkins_build_url.rstrip("/") or jenkins_url
@@ -357,11 +376,12 @@ def refresh_jenkins_statuses(db, batch: ReleaseBatch) -> None:
                     fallback_status, fallback_build, fallback_message = _find_recent_matching_build(base_url, username, password, timeout, verify_tls, item, batch)
                 if fallback_status == 200 and fallback_build:
                     new_status, new_message = _apply_jenkins_build(item, fallback_build)
-                    if item.status != new_status or item.response_message != new_message:
+                    finished_at = _jenkins_build_finished_at(fallback_build) if new_status in {"success", "failed"} else None
+                    if item.status != new_status or item.response_message != new_message or (finished_at and item.finished_at != finished_at):
                         item.status = new_status
                         item.response_message = new_message[:4000]
-                        if new_status in {"success", "failed"}:
-                            item.finished_at = beijing_now()
+                        if finished_at:
+                            item.finished_at = finished_at
                         _write_log(db, batch, new_message, "ERROR" if new_status == "failed" else "INFO", item)
                         changed = True
                     continue
@@ -379,11 +399,12 @@ def refresh_jenkins_statuses(db, batch: ReleaseBatch) -> None:
                     fallback_status, fallback_build, _ = _find_recent_matching_build(base_url, username, password, timeout, verify_tls, item, batch)
                 if fallback_status == 200 and fallback_build:
                     new_status, new_message = _apply_jenkins_build(item, fallback_build)
-                    if item.status != new_status or item.response_message != new_message:
+                    finished_at = _jenkins_build_finished_at(fallback_build) if new_status in {"success", "failed"} else None
+                    if item.status != new_status or item.response_message != new_message or (finished_at and item.finished_at != finished_at):
                         item.status = new_status
                         item.response_message = new_message[:4000]
-                        if new_status in {"success", "failed"}:
-                            item.finished_at = beijing_now()
+                        if finished_at:
+                            item.finished_at = finished_at
                         _write_log(db, batch, new_message, "ERROR" if new_status == "failed" else "INFO", item)
                         changed = True
                     continue
@@ -406,11 +427,12 @@ def refresh_jenkins_statuses(db, batch: ReleaseBatch) -> None:
                 changed = True
             continue
         new_status, new_message = _apply_jenkins_build(item, build_data)
-        if item.status != new_status or item.response_message != new_message:
+        finished_at = _jenkins_build_finished_at(build_data) if new_status in {"success", "failed"} else None
+        if item.status != new_status or item.response_message != new_message or (finished_at and item.finished_at != finished_at):
             item.status = new_status
             item.response_message = new_message[:4000]
-            if new_status in {"success", "failed"}:
-                item.finished_at = beijing_now()
+            if finished_at:
+                item.finished_at = finished_at
             _write_log(db, batch, new_message, "ERROR" if new_status == "failed" else "INFO", item)
             changed = True
     if changed:

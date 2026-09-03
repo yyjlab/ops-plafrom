@@ -293,7 +293,7 @@ def refresh_pre_release_jenkins_status(batch_id: int, db: Session = Depends(get_
     batch = db.query(ReleaseBatch).filter(ReleaseBatch.id == batch_id, ReleaseBatch.environment == "pre").first()
     if not batch:
         return ApiResponse.error("发布批次不存在")
-    refresh_jenkins_statuses(db, batch)
+    refresh_jenkins_statuses(db, batch, refresh_finished=True)
     db.refresh(batch)
     return ApiResponse.ok(data=_batch_dict(batch, include_items=True, db=db), msg="Jenkins 状态已刷新")
 
@@ -478,7 +478,7 @@ def refresh_prod_release_jenkins_status(batch_id: int, db: Session = Depends(get
     batch = db.query(ReleaseBatch).filter(ReleaseBatch.id == batch_id, ReleaseBatch.environment == "prod").first()
     if not batch:
         return ApiResponse.error("发布批次不存在")
-    refresh_jenkins_statuses(db, batch)
+    refresh_jenkins_statuses(db, batch, refresh_finished=True)
     db.refresh(batch)
     return ApiResponse.ok(data=_batch_dict(batch, include_items=True, db=db), msg="Jenkins 状态已刷新")
 
