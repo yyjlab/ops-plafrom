@@ -91,6 +91,27 @@ def _new_release_batch(db: Session, **kwargs) -> ReleaseBatch:
     raise ValueError("生成发布批次号失败，请重试")
 
 
+def _select_releasable_jobs(jobs: list[str], precheck: dict, skip_failed: bool) -> tuple[list[str], list[dict]]:
+    failed_items = [item for item in precheck.get("items", []) if not item.get("ok")]
+    if failed_items and not skip_failed:
+        return [], failed_items
+    failed_names = {item.get("name") for item in failed_items}
+    return [job_name for job_name in jobs if job_name not in failed_names], failed_items
+
+
+def _record_skipped_precheck_jobs(db: Session, batch: ReleaseBatch, failed_items: list[dict], user_id: int) -> None:
+    for item in failed_items:
+        failed_checks = [check for check in item.get("checks", []) if not check.get("ok")]
+        reason = "；".join(f"{check.get('name', '检查')}：{check.get('message', '未通过')}" for check in failed_checks) or "发布前检查未通过"
+        db.add(ReleaseLog(
+            release_batch_id=batch.id,
+            level="WARNING",
+            message=f"发布前检查未通过，已跳过服务 {item.get('name', '-')}：{reason}"[:4000],
+            create_user=user_id,
+            update_user=user_id,
+        ))
+
+
 @router.get("/application-services")
 def list_application_services(
     page: int = Query(1, ge=1),
@@ -272,15 +293,20 @@ def create_pre_release(data: PreReleaseCreate, db: Session = Depends(get_db), cu
         precheck = precheck_release("pre", data.release_type, jobs)
     except ValueError as exc:
         return ApiResponse.error(str(exc))
-    if not precheck["ok"]:
+    jobs_to_release, failed_items = _select_releasable_jobs(jobs, precheck, data.skip_failed_precheck)
+    if failed_items and not data.skip_failed_precheck:
         return ApiResponse.error("发布前检查未通过，请先点击发布前检查查看失败项")
-    batch = _new_release_batch(db, environment="pre", release_type=data.release_type, branch=data.branch.strip(), interval_seconds=data.interval_seconds, source_content=data.jobs_content, total_count=len(jobs), triggered_by=current_user.id, triggered_name=current_user.username, create_user=current_user.id, update_user=current_user.id)
-    for sequence, job_name in enumerate(jobs, start=1):
+    if not jobs_to_release:
+        return ApiResponse.error("发布前检查未通过，没有可发布的 Job")
+    batch = _new_release_batch(db, environment="pre", release_type=data.release_type, branch=data.branch.strip(), interval_seconds=data.interval_seconds, source_content="\n".join(jobs_to_release), total_count=len(jobs_to_release), triggered_by=current_user.id, triggered_name=current_user.username, create_user=current_user.id, update_user=current_user.id)
+    for sequence, job_name in enumerate(jobs_to_release, start=1):
         db.add(ReleaseItem(release_batch_id=batch.id, job_name=job_name, sequence=sequence, create_user=current_user.id, update_user=current_user.id))
+    _record_skipped_precheck_jobs(db, batch, failed_items, current_user.id)
     db.commit()
     db.refresh(batch)
     start_pre_release(batch.id)
-    return ApiResponse.ok(data=_batch_dict(batch), msg=f"已创建发布批次，共 {len(jobs)} 个 Job")
+    skip_message = f"，已跳过 {len(failed_items)} 个检查未通过 Job" if failed_items else ""
+    return ApiResponse.ok(data=_batch_dict(batch), msg=f"已创建发布批次，共 {len(jobs_to_release)} 个 Job{skip_message}")
 
 
 @router.get("/release-dashboard")
@@ -452,13 +478,18 @@ def create_prod_release(data: PreReleaseCreate, db: Session = Depends(get_db), c
         precheck = precheck_release("prod", data.release_type, jobs)
     except ValueError as exc:
         return ApiResponse.error(str(exc))
-    if not precheck["ok"]:
+    jobs_to_release, failed_items = _select_releasable_jobs(jobs, precheck, data.skip_failed_precheck)
+    if failed_items and not data.skip_failed_precheck:
         return ApiResponse.error("发布前检查未通过，请先点击发布前检查查看失败项")
-    batch = _new_release_batch(db, environment="prod", release_type=data.release_type, branch=data.branch.strip(), interval_seconds=data.interval_seconds, source_content=data.jobs_content, total_count=len(jobs), triggered_by=current_user.id, triggered_name=current_user.username, create_user=current_user.id, update_user=current_user.id)
-    for sequence, job_name in enumerate(jobs, start=1):
+    if not jobs_to_release:
+        return ApiResponse.error("发布前检查未通过，没有可发布的服务")
+    batch = _new_release_batch(db, environment="prod", release_type=data.release_type, branch=data.branch.strip(), interval_seconds=data.interval_seconds, source_content="\n".join(jobs_to_release), total_count=len(jobs_to_release), triggered_by=current_user.id, triggered_name=current_user.username, create_user=current_user.id, update_user=current_user.id)
+    for sequence, job_name in enumerate(jobs_to_release, start=1):
         mode = "jenkins" if data.release_type == "frontend" or job_name == "mall-back" else "k8s"
         db.add(ReleaseItem(release_batch_id=batch.id, job_name=job_name, sequence=sequence, deploy_mode=mode, create_user=current_user.id, update_user=current_user.id))
+    _record_skipped_precheck_jobs(db, batch, failed_items, current_user.id)
     db.commit()
     db.refresh(batch)
     start_prod_release(batch.id)
-    return ApiResponse.ok(data=_batch_dict(batch), msg=f"已创建生产发布批次，共 {len(jobs)} 个服务")
+    skip_message = f"，已跳过 {len(failed_items)} 个检查未通过服务" if failed_items else ""
+    return ApiResponse.ok(data=_batch_dict(batch), msg=f"已创建生产发布批次，共 {len(jobs_to_release)} 个服务{skip_message}")

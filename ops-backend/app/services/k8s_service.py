@@ -14,6 +14,30 @@ except ImportError:
     HAS_K8S = False
 
 
+def deployment_label_selector(selector: Any) -> str:
+    """Convert a Kubernetes LabelSelector object to a pod-list selector string."""
+    parts = [f"{key}={value}" for key, value in (selector.match_labels or {}).items()]
+    for expression in selector.match_expressions or []:
+        key, operator, values = expression.key, expression.operator, expression.values or []
+        if operator == "In":
+            if not values:
+                raise RuntimeError(f"标签表达式 {key} In 缺少取值")
+            parts.append(f"{key} in ({','.join(values)})")
+        elif operator == "NotIn":
+            if not values:
+                raise RuntimeError(f"标签表达式 {key} NotIn 缺少取值")
+            parts.append(f"{key} notin ({','.join(values)})")
+        elif operator == "Exists":
+            parts.append(key)
+        elif operator == "DoesNotExist":
+            parts.append(f"!{key}")
+        else:
+            raise RuntimeError(f"不支持的标签表达式操作符：{operator}")
+    if not parts:
+        raise RuntimeError("Deployment 未配置 Pod 标签选择器，无法精确查询 Pod")
+    return ",".join(parts)
+
+
 class K8sService:
     """Kubernetes access bound to one environment-specific ApiClient."""
 
@@ -107,6 +131,8 @@ class K8sService:
                 "node": pod.spec.node_name or "",
                 "node_ip": pod.status.host_ip or pod.spec.node_name or "",
                 "running_time": self._format_duration(pod.status.start_time),
+                "cpu_resources": self._format_container_resources(pod.spec.containers, "cpu"),
+                "memory_resources": self._format_container_resources(pod.spec.containers, "memory"),
                 "images": images,
                 "containers": [container.name for container in pod.spec.containers],
             })
@@ -156,10 +182,7 @@ class K8sService:
         if not containers:
             raise RuntimeError(f"Deployment {deployment_name} 没有容器配置")
         main_container = containers[0]
-        labels = deployment.spec.selector.match_labels or {}
-        if not labels:
-            raise RuntimeError(f"Deployment {deployment_name} 未配置 matchLabels，无法精确查询 Pod")
-        selector = ",".join(f"{key}={value}" for key, value in labels.items())
+        selector = deployment_label_selector(deployment.spec.selector)
         pods = v1.list_namespaced_pod(namespace=namespace, label_selector=selector, _request_timeout=30).items
         pod_items, restart_count, ready_count, abnormal_reasons = [], 0, 0, []
         abnormal_waiting = {"CrashLoopBackOff", "ImagePullBackOff", "ErrImagePull", "CreateContainerConfigError", "CreateContainerError", "RunContainerError"}
@@ -178,20 +201,43 @@ class K8sService:
                 abnormal_reasons.append(reason or pod.status.phase)
             restart_count += restarts
             ready_count += int(is_ready)
-            pod_items.append({"name": pod.metadata.name, "phase": pod.status.phase or "Unknown", "ready": is_ready, "restart_count": restarts, "image": main_container.image, "reason": reason})
+            pod_items.append({
+                "name": pod.metadata.name,
+                "phase": pod.status.phase or "Unknown",
+                "ready": is_ready,
+                "running_time": self._format_duration(pod.status.start_time),
+                "restart_count": restarts,
+                "image": main_container.image,
+                "reason": reason,
+            })
 
         desired = deployment.spec.replicas if deployment.spec.replicas is not None else 1
         deployment_status = deployment.status
         updated = deployment_status.updated_replicas or 0
+        ready_replicas = deployment_status.ready_replicas or 0
         available = deployment_status.available_replicas or 0
+        replicas = deployment_status.replicas or 0
+        unavailable = deployment_status.unavailable_replicas or 0
+        observed_generation = deployment_status.observed_generation or 0
+        generation = deployment.metadata.generation or 0
+        rollout_complete = (
+            observed_generation >= generation
+            and updated == desired
+            and ready_replicas == desired
+            and available == desired
+            and replicas == desired
+            and unavailable == 0
+            and ready_count == desired
+            and len(pod_items) == desired
+        )
         if abnormal_reasons:
             health_status, health_label, health_type, detail = "abnormal", "异常", "danger", "、".join(sorted(set(abnormal_reasons)))
         elif expected_image and main_container.image != expected_image:
             health_status, health_label, health_type, detail = "image_mismatch", "镜像不一致", "danger", "当前镜像与本次发布目标镜像不一致"
-        elif updated >= desired and available >= desired and ready_count >= desired:
+        elif rollout_complete:
             health_status, health_label, health_type, detail = "healthy", "健康", "success", "副本已全部就绪"
         else:
-            health_status, health_label, health_type, detail = "deploying", "发布中", "warning", "等待 Deployment 副本就绪"
+            health_status, health_label, health_type, detail = "deploying", "发布中", "warning", f"更新 {updated}/{desired}，就绪 {ready_replicas}/{desired}，可用 {available}/{desired}，当前副本 {replicas}，不可用 {unavailable}"
         return {
             "deployment_found": True,
             "namespace": namespace,
@@ -199,7 +245,10 @@ class K8sService:
             "current_image": main_container.image,
             "desired_replicas": desired,
             "updated_replicas": updated,
+            "ready_replicas": ready_replicas,
             "available_replicas": available,
+            "replicas": replicas,
+            "unavailable_replicas": unavailable,
             "ready_pods": ready_count,
             "pod_count": len(pod_items),
             "restart_count": restart_count,
@@ -219,7 +268,10 @@ class K8sService:
             "current_image": "",
             "desired_replicas": 0,
             "updated_replicas": 0,
+            "ready_replicas": 0,
             "available_replicas": 0,
+            "replicas": 0,
+            "unavailable_replicas": 0,
             "ready_pods": 0,
             "pod_count": 0,
             "restart_count": 0,
@@ -233,6 +285,21 @@ class K8sService:
     @staticmethod
     def _simplify_image(image: str) -> str:
         return image.split("/")[-1] if "/" in image else image
+
+    @staticmethod
+    def _format_container_resources(containers: list[Any], resource_name: str) -> str:
+        """Format raw Kubernetes resource requests and limits without changing units."""
+        values = []
+        include_container_name = len(containers) > 1
+        for container in containers:
+            resources = container.resources
+            requests = (resources.requests if resources else None) or {}
+            limits = (resources.limits if resources else None) or {}
+            request = requests.get(resource_name) or "-"
+            limit = limits.get(resource_name) or "-"
+            value = f"{request} / {limit}"
+            values.append(f"{container.name}: {value}" if include_container_name else value)
+        return "; ".join(values) or "-"
 
     @staticmethod
     def _format_duration(start_time: Any) -> str:

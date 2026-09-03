@@ -23,7 +23,7 @@
       <el-table-column label="操作" width="95" fixed="right" align="center"><template slot-scope="{ row }"><el-button type="text" @click="showPods(row)">Pod 明细</el-button></template></el-table-column>
     </el-table>
     <pagination v-show="total" :total="total" :page.sync="query.page" :limit.sync="query.limit" @pagination="load" />
-    <el-dialog :title="`${selected.service_name || ''} - Pod 明细`" :visible.sync="podVisible" width="940px" append-to-body><div class="pod-summary"><span>{{ selected.environment === 'prod' ? '生产环境' : '预发环境' }} · {{ selected.health_label || '-' }} · {{ selected.health_detail || '-' }}</span><el-button size="mini" icon="el-icon-refresh" :loading="podLoading" @click="refreshPods">刷新</el-button></div><el-table v-loading="podLoading" :data="selected.pods || []" max-height="420" class="data-table compact-table" empty-text="暂无匹配 Pod"><el-table-column prop="name" label="Pod 名称" min-width="260" show-overflow-tooltip /><el-table-column label="就绪" width="90" align="center"><template slot-scope="{ row }"><el-tag size="mini" :type="row.ready ? 'success' : 'warning'">{{ row.ready ? 'Ready' : 'NotReady' }}</el-tag></template></el-table-column><el-table-column prop="phase" label="状态" width="100" align="center" /><el-table-column prop="restart_count" label="重启次数" width="100" align="center" /><el-table-column prop="image" label="镜像" min-width="220" show-overflow-tooltip /><el-table-column label="原因" min-width="160" show-overflow-tooltip><template slot-scope="{ row }">{{ row.reason || '-' }}</template></el-table-column></el-table><div slot="footer"><el-button @click="podVisible = false">关闭</el-button></div></el-dialog>
+    <el-dialog :title="`${selected.service_name || ''} - Pod 明细`" :visible.sync="podVisible" width="1040px" append-to-body @close="stopPodRefresh"><div class="pod-summary"><div><div>{{ selected.environment === 'prod' ? '生产环境' : '预发环境' }} · {{ selected.health_label || '-' }} · {{ selected.health_detail || '-' }}</div><div class="pod-count-summary">当前 Pod {{ selected.pod_count || 0 }} 个 · Pod 就绪 {{ selected.ready_pods || 0 }}/{{ selected.pod_count || 0 }} · 新版本副本 {{ selected.updated_replicas || 0 }}/{{ selected.desired_replicas || 0 }} · 可用副本 {{ selected.available_replicas || 0 }}/{{ selected.desired_replicas || 0 }} · 每 20 秒自动刷新</div></div><el-button size="mini" icon="el-icon-refresh" :loading="podLoading" @click="refreshPods">刷新</el-button></div><el-table v-loading="podLoading" :data="selected.pods || []" max-height="420" class="data-table compact-table" empty-text="暂无匹配 Pod"><el-table-column prop="name" label="Pod 名称" min-width="260" show-overflow-tooltip /><el-table-column label="就绪" width="90" align="center"><template slot-scope="{ row }"><el-tag size="mini" :type="row.ready ? 'success' : 'warning'">{{ row.ready ? 'Ready' : 'NotReady' }}</el-tag></template></el-table-column><el-table-column prop="phase" label="状态" width="100" align="center" /><el-table-column prop="running_time" label="运行时长" width="100" align="center" /><el-table-column prop="restart_count" label="重启次数" width="100" align="center" /><el-table-column prop="image" label="镜像" min-width="220" show-overflow-tooltip /><el-table-column label="原因" min-width="160" show-overflow-tooltip><template slot-scope="{ row }">{{ row.reason || '-' }}</template></el-table-column></el-table><div slot="footer"><el-button @click="podVisible = false">关闭</el-button></div></el-dialog>
   </div>
 </template>
 
@@ -47,6 +47,8 @@ export default {
       total: 0,
       summary: { healthy: 0, deploying: 0, abnormal: 0, other: 0 },
       refreshTimer: null,
+      podRefreshTimer: null,
+      podRequestId: 0,
       podVisible: false,
       podLoading: false,
       selected: {},
@@ -54,7 +56,7 @@ export default {
     }
   },
   created() { this.load() },
-  beforeDestroy() { clearTimeout(this.refreshTimer) },
+  beforeDestroy() { clearTimeout(this.refreshTimer); this.stopPodRefresh() },
   methods: {
     load() {
       this.loading = true
@@ -83,21 +85,40 @@ export default {
       document.body.removeChild(input)
       this.$message[copied ? 'success' : 'error'](copied ? '镜像地址已复制' : '复制失败，请手工复制')
     },
-    showPods(row) { this.selected = row; this.podVisible = true },
+    showPods(row) { this.stopPodRefresh(); this.selected = { ...row }; this.podVisible = true; this.refreshPods() },
     refreshPods() {
       if (!this.selected.service_name || !this.selected.environment) return
+      const requestId = ++this.podRequestId
+      const serviceName = this.selected.service_name
+      const environment = this.selected.environment
+      const expectedImage = this.selected.target_image || ''
       this.podLoading = true
-      getBackendServicePods({ environment: this.selected.environment, service_name: this.selected.service_name, expected_image: this.selected.target_image || '' }).then(res => {
+      getBackendServicePods({ environment, service_name: serviceName, expected_image: expectedImage }).then(res => {
         const refreshed = res.data || {}
+        if (requestId !== this.podRequestId || refreshed.environment !== environment || refreshed.service_name !== serviceName) return
         this.selected = { ...this.selected, ...refreshed }
         const index = this.items.findIndex(item => item.environment === refreshed.environment && item.service_name === refreshed.service_name)
         if (index >= 0) this.$set(this.items, index, { ...this.items[index], ...refreshed })
-      }).finally(() => { this.podLoading = false })
+        this.refreshSummary()
+      }).finally(() => { if (requestId === this.podRequestId) { this.podLoading = false; this.schedulePodRefresh() } })
+    },
+    schedulePodRefresh() {
+      clearTimeout(this.podRefreshTimer)
+      if (this.podVisible && this.selected.service_name && this.selected.environment) this.podRefreshTimer = setTimeout(this.refreshPods, 20000)
+    },
+    stopPodRefresh() { clearTimeout(this.podRefreshTimer); this.podRefreshTimer = null; this.podRequestId += 1 },
+    refreshSummary() {
+      const summary = { healthy: 0, deploying: 0, abnormal: 0, other: 0 }
+      this.items.forEach(item => {
+        if (item.health_status in summary) summary[item.health_status] += 1
+        else summary.other += 1
+      })
+      this.summary = summary
     }
   }
 }
 </script>
 
 <style scoped>
-.status-toolbar ::v-deep .el-date-editor { width: 260px; }.summary-strip { align-items: center; border-bottom: 1px solid #e7edf5; color: #66758c; display: flex; gap: 28px; margin: 0 0 16px; padding: 0 0 14px; }.summary-strip b { color: #253858; font-size: 18px; margin-left: 4px; }.summary-success b { color: #52a63a; }.summary-danger b { color: #e05252; }.summary-pending b { color: #d68a25; }.pod-summary { align-items: center; color: #66758c; display: flex; justify-content: space-between; margin-bottom: 14px; }.image-cell { align-items: center; display: flex; gap: 4px; min-width: 0; }.image-value { cursor: default; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }.copy-image-button { flex: 0 0 auto; padding: 0; }@media (max-width: 900px) { .summary-strip { flex-wrap: wrap; gap: 10px 20px; } }
+.status-toolbar ::v-deep .el-date-editor { width: 260px; }.summary-strip { align-items: center; border-bottom: 1px solid #e7edf5; color: #66758c; display: flex; gap: 28px; margin: 0 0 16px; padding: 0 0 14px; }.summary-strip b { color: #253858; font-size: 18px; margin-left: 4px; }.summary-success b { color: #52a63a; }.summary-danger b { color: #e05252; }.summary-pending b { color: #d68a25; }.pod-summary { align-items: flex-start; color: #66758c; display: flex; justify-content: space-between; margin-bottom: 14px; }.pod-count-summary { color: #8492a6; font-size: 13px; line-height: 22px; margin-top: 4px; }.image-cell { align-items: center; display: flex; gap: 4px; min-width: 0; }.image-value { cursor: default; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }.copy-image-button { flex: 0 0 auto; padding: 0; }@media (max-width: 900px) { .summary-strip { flex-wrap: wrap; gap: 10px 20px; }.pod-summary { flex-direction: column; gap: 10px; } }
 </style>

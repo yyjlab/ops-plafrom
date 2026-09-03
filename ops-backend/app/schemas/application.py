@@ -48,3 +48,4 @@ class PreReleaseCreate(BaseModel):
     branch: str = Field(default="origin/master", min_length=1, max_length=200)
     interval_seconds: int = Field(ge=0, le=600)
     jobs_content: str = Field(min_length=1, max_length=20000)
+    skip_failed_precheck: bool = False

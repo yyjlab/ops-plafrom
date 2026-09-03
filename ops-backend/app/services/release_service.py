@@ -16,7 +16,7 @@ from app.core.config import settings
 from app.core.timezone import beijing_now
 from app.db.session import SessionLocal
 from app.models.application import ReleaseBatch, ReleaseItem, ReleaseLog
-from app.services.k8s_service import HAS_K8S, K8sService
+from app.services.k8s_service import HAS_K8S, K8sService, deployment_label_selector
 
 logger = logging.getLogger(__name__)
 _JOB_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$")
@@ -578,7 +578,7 @@ def _read_prod_deployment(name: str):
     service = K8sService("prod")
     try:
         apps = service.apps_api()
-        deployment = apps.read_namespaced_deployment(name=name, namespace=settings.k8s_prod_namespace)
+        deployment = apps.read_namespaced_deployment(name=name, namespace=settings.k8s_prod_namespace, _request_timeout=30)
         containers = deployment.spec.template.spec.containers or []
         if not containers:
             raise RuntimeError(f"Deployment {name} 没有可发布的容器")
@@ -589,21 +589,112 @@ def _read_prod_deployment(name: str):
         raise
 
 
-def _update_prod_image(apps, deployment_name: str, container_name: str, target_image: str) -> None:
+def _update_prod_image(apps, deployment_name: str, container_name: str, target_image: str):
     body = {"spec": {"template": {"spec": {"containers": [{"name": container_name, "image": target_image}]}}}}
-    apps.patch_namespaced_deployment(name=deployment_name, namespace=settings.k8s_prod_namespace, body=body)
+    return apps.patch_namespaced_deployment(name=deployment_name, namespace=settings.k8s_prod_namespace, body=body, _request_timeout=30)
 
 
-def _wait_prod_rollout(apps, deployment_name: str) -> None:
+def _prod_rollout_state(deployment) -> dict[str, int | bool]:
+    desired = deployment.spec.replicas if deployment.spec.replicas is not None else 1
+    status = deployment.status
+    observed_generation = status.observed_generation or 0
+    generation = deployment.metadata.generation or 0
+    updated = status.updated_replicas or 0
+    ready = status.ready_replicas or 0
+    available = status.available_replicas or 0
+    replicas = status.replicas or 0
+    unavailable = status.unavailable_replicas or 0
+    complete = (
+        observed_generation >= generation
+        and updated == desired
+        and ready == desired
+        and available == desired
+        and replicas == desired
+        and unavailable == 0
+    )
+    return {
+        "desired": desired,
+        "updated": updated,
+        "ready": ready,
+        "available": available,
+        "replicas": replicas,
+        "unavailable": unavailable,
+        "complete": complete,
+    }
+
+
+def _format_prod_rollout_state(state: dict[str, int | bool]) -> str:
+    return (
+        f"更新副本 {state['updated']}/{state['desired']}，"
+        f"就绪副本 {state['ready']}/{state['desired']}，"
+        f"可用副本 {state['available']}/{state['desired']}，"
+        f"当前副本 {state['replicas']}，不可用 {state['unavailable']}"
+    )
+
+
+def _deployment_container_image(deployment, container_name: str) -> str:
+    containers = deployment.spec.template.spec.containers or []
+    container = next((item for item in containers if item.name == container_name), None)
+    if not container:
+        raise RuntimeError(f"Deployment 缺少容器 {container_name}")
+    return container.image or ""
+
+
+def _prod_rollout_pods_ready(core, deployment, container_name: str, target_image: str) -> tuple[bool, str, int, int]:
+    selector = deployment_label_selector(deployment.spec.selector)
+    pods = core.list_namespaced_pod(namespace=settings.k8s_prod_namespace, label_selector=selector, _request_timeout=30).items
+    active_pods = [pod for pod in pods if not pod.metadata.deletion_timestamp]
+    desired = deployment.spec.replicas if deployment.spec.replicas is not None else 1
+    ready_pods = 0
+    mismatched_images = 0
+    for pod in active_pods:
+        statuses = pod.status.container_statuses or []
+        container_status = next((status for status in statuses if status.name == container_name), None)
+        ready_pods += int(bool(container_status and container_status.ready))
+        pod_containers = pod.spec.containers or []
+        pod_container = next((item for item in pod_containers if item.name == container_name), None)
+        mismatched_images += int(not pod_container or pod_container.image != target_image)
+    if len(active_pods) != desired or ready_pods != desired or mismatched_images:
+        detail = f"Pod 就绪 {ready_pods}/{len(active_pods)}，目标 {desired}"
+        if mismatched_images:
+            detail = f"{detail}；镜像不一致 {mismatched_images} 个"
+        return False, detail, len(active_pods), ready_pods
+    return True, f"Pod 就绪 {ready_pods}/{len(active_pods)}", len(active_pods), ready_pods
+
+
+def _wait_prod_rollout(apps, core, deployment_name: str, container_name: str, target_image: str, expected_generation: int) -> dict[str, int | bool | str]:
     deadline = time.monotonic() + settings.k8s_prod_rollout_timeout_seconds
+    last_state = None
+    pod_detail = ""
+    last_query_error = ""
     while time.monotonic() < deadline:
-        deployment = apps.read_namespaced_deployment(name=deployment_name, namespace=settings.k8s_prod_namespace)
-        desired = deployment.spec.replicas if deployment.spec.replicas is not None else 1
-        status = deployment.status
-        if (status.observed_generation or 0) >= (deployment.metadata.generation or 0) and (status.updated_replicas or 0) >= desired and (status.available_replicas or 0) >= desired:
-            return
+        try:
+            deployment = apps.read_namespaced_deployment(name=deployment_name, namespace=settings.k8s_prod_namespace, _request_timeout=30)
+        except Exception as exc:
+            last_query_error = f"Kubernetes 查询失败：{exc}"
+            time.sleep(5)
+            continue
+        generation = deployment.metadata.generation or 0
+        if expected_generation and generation > expected_generation:
+            raise RuntimeError(f"Deployment 已被后续更新覆盖：本次 generation {expected_generation}，当前 generation {generation}")
+        if expected_generation and generation == expected_generation and _deployment_container_image(deployment, container_name) != target_image:
+            raise RuntimeError("Deployment 当前镜像与本次目标镜像不一致")
+        last_state = _prod_rollout_state(deployment)
+        if last_state["complete"]:
+            try:
+                pods_ready, pod_detail, pod_count, ready_pods = _prod_rollout_pods_ready(core, deployment, container_name, target_image)
+            except Exception as exc:
+                last_query_error = f"Pod 查询失败：{exc}"
+                pods_ready = False
+            if pods_ready:
+                return {**last_state, "pod_count": pod_count, "ready_pods": ready_pods, "pod_detail": pod_detail}
         time.sleep(5)
-    raise RuntimeError(f"Deployment {deployment_name} 在 {settings.k8s_prod_rollout_timeout_seconds} 秒内未完成滚动发布")
+    detail = _format_prod_rollout_state(last_state) if last_state else "未获取到 Deployment 状态"
+    if pod_detail:
+        detail = f"{detail}；{pod_detail}"
+    if last_query_error:
+        detail = f"{detail}；{last_query_error}"
+    raise RuntimeError(f"Deployment {deployment_name} 在 {settings.k8s_prod_rollout_timeout_seconds} 秒内未完成滚动发布（{detail}）")
 
 
 def _run_pre_release(batch_id: int) -> None:
@@ -716,11 +807,11 @@ def _run_prod_release(batch_id: int) -> None:
                         item.target_image = target_image
                         _write_log(db, batch, f"已备份镜像 {previous_image}，目标镜像 {target_image}", item=item)
                         db.commit()
-                        _update_prod_image(apps, item.job_name, container_name, target_image)
+                        patched_deployment = _update_prod_image(apps, item.job_name, container_name, target_image)
                         item.status, item.rollout_status = "rolling", "rolling"
                         _write_log(db, batch, "Deployment 镜像已更新，继续按间隔下发后续服务；全部下发后统一检查滚动发布结果", item=item)
                         db.commit()
-                        pending_rollouts.append(item)
+                        pending_rollouts.append((item, patched_deployment.metadata.generation or 0, target_image))
             except Exception as exc:
                 logger.exception("Production release batch=%s job=%s failed", batch.id, item.job_name)
                 item.status, item.rollout_status, item.response_message, item.finished_at = "failed", "failed", str(exc)[:4000], beijing_now()
@@ -739,15 +830,16 @@ def _run_prod_release(batch_id: int) -> None:
         if pending_rollouts:
             _write_log(db, batch, f"镜像下发阶段完成，开始检查 {len(pending_rollouts)} 个 Kubernetes 服务的滚动发布结果")
             db.commit()
-        for item in pending_rollouts:
+        for item, expected_generation, target_image in pending_rollouts:
             k8s_service = None
             try:
-                k8s_service, apps, _, _, _ = _read_prod_deployment(item.job_name)
-                _wait_prod_rollout(apps, item.job_name)
-                item.rollout_status, item.status, item.response_message = "success", "success", "Kubernetes 滚动发布完成"
+                k8s_service, apps, _, container_name, _ = _read_prod_deployment(item.job_name)
+                rollout_state = _wait_prod_rollout(apps, k8s_service.core_api(), item.job_name, container_name, target_image, expected_generation)
+                completion_message = f"Kubernetes 滚动发布完成（{_format_prod_rollout_state(rollout_state)}；{rollout_state['pod_detail']}）"
+                item.rollout_status, item.status, item.response_message = "success", "success", completion_message
                 item.triggered_at = item.finished_at = beijing_now()
                 batch.success_count += 1
-                _write_log(db, batch, "Kubernetes 滚动发布完成", item=item)
+                _write_log(db, batch, completion_message, item=item)
             except Exception as exc:
                 logger.exception("Production rollout check batch=%s job=%s failed", batch.id, item.job_name)
                 item.status, item.rollout_status, item.response_message, item.finished_at = "failed", "failed", str(exc)[:4000], beijing_now()
