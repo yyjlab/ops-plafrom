@@ -1,43 +1,268 @@
 # 运维平台
 
-面向内部研发与运维协作的管理平台。前端基于 Vue 2 + Element UI，后端基于 FastAPI；平台按本地开发和传统生产部署设计，Kubernetes 作为容器查询和应用发布的目标环境。
+面向研发与运维团队的内部管理平台，用于统一管理应用服务、Kubernetes Pod、华为云 ECS 资源、任务计划、预发/生产发布，以及 RabbitMQ 消息批量投递。
+
+前端基于 Vue 2 + Element UI，后端基于 FastAPI。平台使用 MySQL 持久化业务数据；Jenkins、Kubernetes、华为云和 RabbitMQ 均为外部系统，通过环境变量注入连接配置和凭据。
+
+## 系统说明
+
+平台将日常运维动作集中到一个带审计和权限控制的界面中：
+
+- 发布：预发环境通过 Jenkins 批量触发前后端 Job；生产前端通过 Jenkins 发布，生产后端从华为云 SWR 获取镜像并滚动更新 Kubernetes Deployment。
+- 运行状态：按测试、预发、生产环境查看 Pod 状态、资源 Request/Limit、运行时长和容器日志；后端发布状态可关联最近发布批次与 Pod 明细。
+- 资源：同步华为云 ECS 清单和 CES 近 30 天聚合指标，辅助识别低利用率主机。
+- 自动化：维护 Shell/Python 定时任务、执行日志和失败通知；内置资源同步与审计日志清理调度。
+- 工具：按行生成 RabbitMQ 消息，支持 Header、模板、发送间隔、持久化和投递记录。
+
+平台预置两种角色：
+
+| 角色 | 权限范围 |
+| --- | --- |
+| `system_admin` | 全部功能，包括发布、资源、任务、系统配置、用户与角色管理。 |
+| `normal_user` | 应用服务台账、发布看板、容器环境与 Pod 日志查询。 |
+
+首次启动时，如 `INITIAL_ADMIN_USERNAME` 尚不存在且配置了 `INITIAL_ADMIN_PASSWORD`，后端会创建首个系统管理员。
 
 ## 功能总览
 
-| 功能模块 | 子模块 | 功能说明 |
+| 功能模块 | 子模块 | 主要能力 |
 | --- | --- | --- |
-| 身份认证 | 登录与权限 | 本地账号密码登录；内置系统管理员、普通用户两类角色，并按菜单和接口控制权限。 |
-| 应用 | 应用服务 | 维护前端、后端应用服务台账，支持管理员手工新增发布服务模板。 |
-| 应用 | 发布看板 | 按服务名称展示预发、生产环境最近一次发布结果，便于查看当前发布情况。 |
-| 容器 | 测试、预发、生产环境 | 分环境查询 Pod，支持按应用名称、Pod 状态筛选，并查看容器日志。 |
-| 容器 | Pod 运行信息 | 展示状态、重启次数、节点、镜像、运行时长，以及 CPU/内存 Request 与 Limit；多容器 Pod 保留各容器原始资源配置。 |
-| 资源 | 云服务器 | 同步并查询华为云 ECS 清单，保留资源状态与基础信息。 |
-| 资源 | 闲置主机发现 | 根据 CES CPU、内存利用率识别候选闲置主机，支持确认处置与隐藏周期管理。 |
-| 任务计划 | 任务管理 | 管理 Shell、Python 定时任务，支持手动执行、Cron 调度和执行参数配置。 |
-| 任务计划 | 任务日志与失败通知 | 独立保存执行日志；任务失败可通过系统配置发送邮件或钉钉机器人通知。 |
-| 应用发布 | 预发环境发布 | 前端、后端 Jenkins Job 按配置间隔批量触发；发布前可仅检查，也可跳过检查失败项后确认发布。 |
-| 应用发布 | 生产环境发布 | 前端按间隔触发生产 Jenkins；后端从 SWR 获取最新镜像并滚动更新 Kubernetes Deployment，支持停止后续下发。 |
-| 应用发布 | 发布记录与状态 | 保存发布批次、服务明细、执行日志和 Jenkins 控制台；后端发布状态可查看 Pod 明细并自动刷新。 |
-| 应用工具 | MQ 消息批量投递 | 向 RabbitMQ 批量投递消息，支持自定义 Header、消息模板、逐行消息体、发送间隔及消息持久化。 |
-| 系统管理 | 系统配置 | 维护 SMTP、钉钉机器人等运行配置。 |
-| 系统管理 | 用户、角色、操作日志 | 管理用户和角色；操作日志只读保存，便于审计关键操作。 |
+| 身份认证 | 登录与角色 | 本地账号密码登录、JWT 鉴权、菜单与接口角色控制。 |
+| 应用 | 应用服务 | 维护服务台账、代码地址、负责人、项目组与 Jenkins 地址。 |
+| 应用 | 发布看板 | 按服务显示最近一次预发/生产发布结果。 |
+| 容器 | Pod 查询 | 查询测试、预发、生产 Pod；支持应用名和状态筛选。 |
+| 容器 | Pod 明细与日志 | 查看状态、重启次数、节点、镜像、运行时长、CPU/内存 Request/Limit，以及多容器日志。 |
+| 资源 | 云服务器 | 同步与查询华为云 ECS 资源清单。 |
+| 资源 | 闲置主机发现 | 依据近 30 天 CPU、内存平均利用率识别候选闲置主机，支持确认与 30 天隐藏周期。 |
+| 任务计划 | 任务管理 | 管理 Shell/Python 脚本、Cron、手动执行、超时和失败通知。 |
+| 应用发布 | 预发发布 | 发布前检查、按间隔触发 Jenkins Job、批次/明细/控制台日志、可跳过检查失败项。 |
+| 应用发布 | 生产发布 | 前端 Jenkins 发布；后端 SWR 最新镜像发布、Kubernetes 滚动等待、停止后续下发。 |
+| 应用发布 | 后端发布状态 | 查询最近发布服务的 Deployment/Pod 健康状态、运行时长和日志。 |
+| 应用工具 | MQ 消息批量投递 | RabbitMQ Header、原样 JSON/模板消息、逐行投递、持久化、发送间隔和记录查询。 |
+| 系统管理 | 系统配置与审计 | SMTP、钉钉等运行配置；用户、角色、操作日志与保留期清理。 |
 
-权限初始化为 `system_admin`（系统管理员）和 `normal_user`（普通用户）。普通用户可查看容器模块、查看发布看板，并新增和维护应用服务台账；应用发布、后端发布状态、资源、任务计划及系统管理仅系统管理员可用。
+## 重要边界
 
-## 本地开发
+1. **仅限内部受控环境。** 平台可读取生产 Pod 日志、调用 Jenkins、更新生产 Deployment、发送 RabbitMQ 消息。必须经由受限网络访问，并为系统管理员分配最小必要权限。
+2. **凭据只能通过环境变量或密钥管理注入。** 不要提交 `.env.dev`、`.env.prod`、kubeconfig、Jenkins Token、华为云 AK/SK、RabbitMQ 密码或数据库密码。
+3. **MySQL 是唯一业务数据源。** 用户、发布批次、任务、资源、闲置发现、消息投递和审计日志均保存在同一个 MySQL 数据库。部署前应完成备份与恢复演练。
+4. **生产后端发布没有自动回滚。** 平台会记录发布前镜像，并等待 Kubernetes Deployment 与新 Pod 就绪；发布失败需根据批次记录人工处理或回滚。
+5. **MQ 投递成功仅表示请求已被 RabbitMQ 接收并路由。** 不代表消费者已成功处理业务消息。消息内容、Exchange、Routing Key 和 Header 必须由业务方确认。
+6. **内置调度要求后端单实例运行。** 后端进程内运行 APScheduler，负责任务计划、华为云同步和审计清理。生产环境默认只能运行一个 `backend` 副本；若要多副本部署，需先引入分布式锁或独立调度器。
+7. **当前 Kubernetes 查询使用配置的 kubeconfig，默认命名空间为 `default`。** 生产后端镜像发布命名空间由 `K8S_PROD_NAMESPACE` 控制；变更命名空间前需同步核对 Jenkins Job、Deployment 名称和权限。
 
-1. 复制 `ops-backend/.env.dev.example` 为 `ops-backend/.env.dev`，填写 MySQL、初始管理员、kubeconfig 和发布命令。真实密码不应提交到 Git。
-2. 后端：进入 `ops-backend`，安装 `requirements.txt` 后执行 `python3 manage.py`。
-3. 前端：进入 `ops-frontend`，执行 `npm install`，再执行 `npm run dev`。
-4. 浏览器访问 `http://localhost:9090`。后端开发文档为 `http://localhost:9091/docs`。
+## 代码结构
 
-开发环境可用 `docker compose -f docker-compose.dev.yml up --build` 启动前后端。该配置使用本地 `.env.dev` 中指向的 MySQL 8，不会创建或覆盖数据库容器。
+```text
+ops-platform/
+├── docker-compose.yml              # 生产 Compose：backend + frontend
+├── docker-compose.dev.yml          # 本地开发 Compose
+├── kubeconfig/                     # 本地或部署时挂载的 kubeconfig（不提交）
+├── ops-backend/
+│   ├── app/
+│   │   ├── api/                    # FastAPI 路由：认证、发布、容器、资源、任务、MQ 等
+│   │   ├── core/                   # 配置、鉴权、时区等基础能力
+│   │   ├── db/                     # 数据库初始化和会话
+│   │   ├── models/                 # SQLAlchemy 模型
+│   │   ├── schemas/                # 请求/响应数据模型
+│   │   ├── services/               # Jenkins、K8s、华为云、MQ、任务等领域服务
+│   │   └── sql/                    # 新环境建表和已有环境升级 SQL
+│   ├── .env.dev.example            # 开发环境变量模板
+│   ├── .env.prod.example           # 生产环境变量模板
+│   ├── manage.py                   # 本地 FastAPI 启动入口
+│   └── requirements.txt
+└── ops-frontend/
+    ├── src/api/                    # 后端 API 封装
+    ├── src/views/                  # 应用、容器、资源、任务、发布、系统管理页面
+    ├── src/router/                 # 菜单和角色路由
+    ├── nginx.conf                  # 生产 API 反向代理和 Vue History 回退
+    ├── Dockerfile                  # Node 构建 + Nginx 静态站点镜像
+    └── package.json
+```
+
+## 技术栈
+
+| 分类 | 技术 |
+| --- | --- |
+| 前端 | Vue 2.7、Vue Router、Vuex、Element UI、Axios、ECharts、Webpack（Vue CLI 4） |
+| 后端 | Python 3.12、FastAPI、Uvicorn、Pydantic Settings、SQLAlchemy 2 |
+| 数据库 | MySQL 8、PyMySQL |
+| 调度 | APScheduler |
+| 容器与发布 | Docker Compose、Nginx、Kubernetes Python Client、Jenkins REST API |
+| 云与消息 | 华为云 ECS/CES/SWR SDK、RabbitMQ Management API |
+
+## 配置说明
+
+后端根据 `APP_ENV` 读取 `ops-backend/.env.dev` 或 `ops-backend/.env.prod`；Docker Compose 会把根目录 `.env.prod` 中的值注入生产后端容器。
+
+| 配置组 | 关键变量 | 用途 |
+| --- | --- | --- |
+| 数据库 | `DB_HOST`、`DB_PORT`、`DB_USER`、`DB_PASSWORD`、`DB_NAME` | 平台唯一业务库。 |
+| 认证 | `SECRET_KEY`、`TOKEN_EXPIRE_SECONDS`、`INITIAL_ADMIN_*` | JWT 签名和首次管理员初始化。 |
+| Kubernetes | `K8S_KUBECONFIG_TEST/PRE/PROD`、`K8S_PROD_NAMESPACE` | 各环境 Pod 查询与生产后端发布。 |
+| Jenkins | `JENKINS_PRE_*`、`JENKINS_PROD_*` | 预发/生产 Jenkins 调用与下发间隔。 |
+| SWR | `HUAWEI_SWR_*` | 生产后端从 SWR 查询最新镜像 Tag。 |
+| 华为云资源 | `HUAWEI_ECS_*`、`HUAWEI_IDLE_*` | ECS 清单、CES 指标与闲置识别。 |
+| RabbitMQ | `RABBITMQ_*`、`MQ_PUBLISH_RETENTION_DAYS` | MQ 消息批量投递。 |
+| 审计 | `OPERATION_LOG_*` | 操作日志自动清理。 |
+
+可参考 [ops-backend/.env.dev.example](ops-backend/.env.dev.example) 和 [ops-backend/.env.prod.example](ops-backend/.env.prod.example)。
+
+## 快速开始
+
+### 前置条件
+
+- MySQL 8，已创建业务数据库，例如 `ops`。
+- Python 3.12 和 Node.js 16，或使用 Docker Compose。
+- 需要相应功能时，准备 Jenkins、Kubernetes、华为云、RabbitMQ 的网络连通性和最小权限凭据。
+
+### 本地开发
+
+1. 准备环境变量与数据库。
+
+   ```powershell
+   Copy-Item ops-backend/.env.dev.example ops-backend/.env.dev
+   mysql -u root -p -e "CREATE DATABASE IF NOT EXISTS ops DEFAULT CHARACTER SET utf8mb4;"
+   Get-Content -Raw ops-backend/app/sql/001_init_schema.sql | mysql -u root -p ops
+   ```
+
+   填写 `ops-backend/.env.dev` 中的 MySQL、`SECRET_KEY` 和初始管理员密码。暂不使用的外部集成功能可保留为空，但进入对应页面或发起对应操作时会提示配置缺失。
+
+2. 启动后端。
+
+   ```powershell
+   cd ops-backend
+   python -m venv .venv
+   .\.venv\Scripts\Activate.ps1
+   pip install -r requirements.txt
+   $env:RELOAD = "true"
+   python manage.py
+   ```
+
+   后端地址为 `http://localhost:9091`，开发文档为 `http://localhost:9091/docs`。
+
+3. 启动前端。
+
+   ```powershell
+   cd ops-frontend
+   npm install
+   npm run dev
+   ```
+
+   浏览器访问 `http://localhost:9090`。开发前端会把 `/dev-api/` 代理到 `http://127.0.0.1:9091/`。
+
+4. 运行检查。
+
+   ```powershell
+   cd ops-backend
+   python -m compileall app
+   cd ../ops-frontend
+   npm run lint
+   ```
+
+### 使用 Docker Compose 本地开发
+
+`docker-compose.dev.yml` 不创建 MySQL，仍需先准备可访问的 MySQL 并填写 `ops-backend/.env.dev`。
+
+```powershell
+Copy-Item ops-backend/.env.dev.example ops-backend/.env.dev
+docker compose -f docker-compose.dev.yml up --build
+```
+
+开发容器会将本地后端源码挂载到 `/app`，前端容器执行 `npm install && npm run dev`。停止服务使用 `docker compose -f docker-compose.dev.yml down`。
 
 ## 生产部署
 
-1. 复制 `ops-backend/.env.prod.example` 为 `ops-backend/.env.prod`，填写外置 MySQL、Jenkins、华为云及初始管理员变量；Compose 不会创建 MySQL 容器。
-2. 创建 `kubeconfig` 目录，将需要访问的集群配置放入其中，例如 `kubeconfig/pre.yaml`、`kubeconfig/prod.yaml`；`.env.prod` 内使用容器路径 `/etc/kubeconfig/pre.yaml`、`/etc/kubeconfig/prod.yaml`。如配置文件位于其他目录，启动前设置 `KUBECONFIG_DIR` 为该目录的绝对路径。
-3. 新建数据库建议手工执行 `ops-backend/app/sql/001_init_schema.sql` 创建表结构；后端启动也会仅创建缺失表，不会修改或删除已有表字段、索引和数据。已有数据库的后续变更使用经审核的独立 SQL 手工执行。
-4. 执行 `docker compose up -d --build`。前端默认监听宿主机 `80` 端口；端口冲突时设置 `OPS_HTTP_PORT` 后启动。
+### 1. 准备数据库和升级脚本
 
-生产前端由 Nginx 提供静态文件，并将 `/prod-api/` 代理到 FastAPI。首次启动时，若 `INITIAL_ADMIN_USERNAME` 尚不存在且已配置 `INITIAL_ADMIN_PASSWORD`，将创建该系统管理员。
+新环境在 MySQL 8 中创建数据库后，执行：
+
+```powershell
+Get-Content -Raw ops-backend/app/sql/001_init_schema.sql | mysql -u ops_user -p ops
+```
+
+已有环境不要重复执行全量建表脚本或直接改表结构。按版本、经审核后执行 `ops-backend/app/sql/` 下对应的增量 SQL，例如：
+
+```powershell
+Get-Content -Raw ops-backend/app/sql/002_release_item_jenkins_build_fields.sql | mysql -u ops_user -p ops
+```
+
+后端启动时只会创建缺失表，不会自动执行 `ALTER TABLE`、删除列、索引或历史数据。
+
+### 2. 准备生产配置与 kubeconfig
+
+生产 Compose 的 `backend` 服务读取仓库根目录的 `.env.prod`：
+
+```powershell
+Copy-Item ops-backend/.env.prod.example .env.prod
+```
+
+填写数据库、`SECRET_KEY`、管理员、Jenkins、SWR、华为云和 RabbitMQ 配置。生产凭据应由密钥管理系统或部署环境变量注入；不要将 `.env.prod` 提交到仓库。
+
+准备 kubeconfig，例如：
+
+```text
+kubeconfig/
+├── test.yaml
+├── pre.yaml
+└── prod.yaml
+```
+
+`.env.prod` 中使用容器内路径：
+
+```dotenv
+K8S_KUBECONFIG_TEST=/etc/kubeconfig/test.yaml
+K8S_KUBECONFIG_PRE=/etc/kubeconfig/pre.yaml
+K8S_KUBECONFIG_PROD=/etc/kubeconfig/prod.yaml
+```
+
+默认将仓库的 `./kubeconfig` 只读挂载到 `/etc/kubeconfig`。若 kubeconfig 位于其他目录，需在执行 Compose 前设置宿主机环境变量：
+
+```powershell
+$env:KUBECONFIG_DIR = "D:\secure\ops-kubeconfig"
+```
+
+### 3. 启动与验证
+
+```powershell
+docker compose up -d --build
+docker compose ps
+docker compose logs -f backend
+```
+
+默认访问地址为 `http://<host>:9090`：生产 Compose 将前端 Nginx 的容器 `80` 端口映射为宿主机 `9090`。Nginx 将 `/prod-api/` 代理到后端容器的 `9091` 端口。
+
+可使用以下健康检查验证：
+
+```powershell
+Invoke-WebRequest http://localhost:9090/prod-api/health
+```
+
+停止服务：
+
+```powershell
+docker compose down
+```
+
+常规更新：
+
+```powershell
+docker compose up -d --build
+docker compose logs --tail=200 backend frontend
+```
+
+## 运行维护
+
+- 每日 `01:00`（Asia/Shanghai）同步华为云 ECS 清单；每日 `02:00` 检查闲置主机监控同步是否到期，默认每 3 天实际同步一次。
+- 每日 `03:30` 按 `OPERATION_LOG_RETENTION_DAYS` 清理过期操作日志。
+- 闲置主机“数据更新时间”表示 CES 指标被本次同步写入 MySQL 的时间，不一定等于计划任务的 `02:00` 触发时间；手工点击“同步监控数据”也会更新它。
+- 发布记录在运行中每 30 秒同步并刷新 Jenkins 状态；详情页可查看 Jenkins 控制台和批次执行日志。
+- 生产后端发布完成前会等待 Deployment 版本、镜像和 Pod 就绪状态满足条件；超时由 `K8S_PROD_ROLLOUT_TIMEOUT_SECONDS` 控制。
+
+## 安全检查清单
+
+- 使用至少 32 字节随机 `SECRET_KEY`，例如 `openssl rand -hex 32`。
+- Jenkins、Kubernetes、华为云和 RabbitMQ 账号均使用最小权限账号。
+- 生产 kubeconfig 只授予所需命名空间的读取权限，以及生产后端发布所需 Deployment 更新权限。
+- 在反向代理、VPN 或访问控制层限制平台入口，并定期审查系统管理员账号和操作日志。
+- 数据库、`kubeconfig`、`.env.prod` 与发布记录应纳入备份策略；测试恢复流程后再执行高风险发布。
