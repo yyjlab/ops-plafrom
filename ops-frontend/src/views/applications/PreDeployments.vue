@@ -13,18 +13,46 @@
         <div class="release-actions"><el-button icon="el-icon-check" :loading="checking" :disabled="!parsedJobs.length || submitting" @click="precheck">发布前仅检查</el-button><el-button type="primary" icon="el-icon-s-promotion" :loading="checking || submitting" :disabled="!parsedJobs.length || checking" @click="submit">发布到预发环境</el-button></div>
       </el-form>
     </section>
-    <section class="history-section">
+    <section class="history-section release-history-section">
       <div class="section-heading"><h3>发布记录</h3><span>记录 Jenkins 触发结果，运行中的批次每 30 秒自动刷新</span></div>
       <el-table v-loading="loading" :data="items" class="data-table" empty-text="暂无发布记录">
         <el-table-column prop="batch_no" label="批次" width="150" /><el-table-column label="类型" width="110"><template slot-scope="{ row }"><el-tag size="mini" :type="row.release_type === 'frontend' ? 'primary' : 'success'">{{ typeLabel(row.release_type) }}</el-tag></template></el-table-column><el-table-column prop="branch" label="分支" min-width="160" show-overflow-tooltip /><el-table-column label="服务名称" min-width="240" show-overflow-tooltip><template slot-scope="{ row }">{{ serviceNames(row) }}</template></el-table-column><el-table-column label="服务" width="150"><template slot-scope="{ row }">{{ row.total_count }} 个 / 成功 {{ row.success_count }} / 失败 {{ row.failure_count }}</template></el-table-column><el-table-column label="状态" width="110"><template slot-scope="{ row }"><el-tag size="mini" :type="statusType(row.status)">{{ statusLabel(row.status) }}</el-tag></template></el-table-column><el-table-column prop="duration_label" label="发布耗时" width="125" align="center" /><el-table-column prop="triggered_name" label="发布人" width="110" /><el-table-column prop="create_time" label="创建时间" width="175" /><el-table-column label="详情" width="90" fixed="right"><template slot-scope="{ row }"><el-button type="text" @click="showDetail(row)">日志</el-button></template></el-table-column>
       </el-table>
+      <div v-loading="loading" class="release-mobile-list">
+        <article v-for="row in items" :key="`mobile-${row.id}`" class="release-mobile-card">
+          <div class="release-mobile-card-header">
+            <strong>{{ row.batch_no }}</strong>
+            <el-tag size="mini" :type="statusType(row.status)">{{ statusLabel(row.status) }}</el-tag>
+          </div>
+          <div class="release-mobile-card-meta"><el-tag size="mini" :type="row.release_type === 'frontend' ? 'primary' : 'success'">{{ typeLabel(row.release_type) }}</el-tag><span>{{ row.branch || '-' }}</span></div>
+          <div class="release-mobile-card-service">{{ serviceNames(row) }}</div>
+          <dl class="release-mobile-card-details">
+            <div><dt>服务</dt><dd>{{ row.total_count }} 个</dd></div>
+            <div><dt>结果</dt><dd>成功 {{ row.success_count }} / 失败 {{ row.failure_count }}</dd></div>
+            <div><dt>耗时</dt><dd>{{ row.duration_label || '-' }}</dd></div>
+            <div><dt>创建时间</dt><dd>{{ row.create_time || '-' }}</dd></div>
+          </dl>
+          <el-button type="primary" plain class="release-mobile-detail-button" @click="showDetail(row)">查看发布详情</el-button>
+        </article>
+        <div v-if="!loading && !items.length" class="release-mobile-empty">暂无发布记录</div>
+      </div>
       <pagination v-show="total" :total="total" :page.sync="query.page" :limit.sync="query.limit" @pagination="load" />
     </section>
-    <el-dialog title="应用服务输入说明" :visible.sync="helpVisible" width="560px" append-to-body><div class="help-content"><p>一行填写一个 Jenkins Job 名称。支持直接从现有 `be_app.txt` 或 `fe_app.txt` 粘贴。</p><p>空行和以 `#` 开头的注释行会忽略；重复 Job 只会触发一次。</p><p>前端默认间隔 60 秒，后端默认间隔 20 秒；可按发布节奏调整。`mall-back` 后端发布会自动附带 `env=PRE` 参数。</p><p>页面显示 Jenkins 接口触发结果；点击发布记录中的“日志”可查看每个 Job 的 HTTP 状态与 Jenkins 队列地址。</p></div><div slot="footer"><el-button type="primary" @click="helpVisible = false">知道了</el-button></div></el-dialog>
-    <el-dialog :title="`选择${typeLabel(form.release_type)}服务`" :visible.sync="servicePickerVisible" width="1100px" append-to-body><div class="service-picker-toolbar"><el-input v-model.trim="serviceKeyword" clearable prefix-icon="el-icon-search" placeholder="搜索服务名称" class="service-search" /><el-button icon="el-icon-circle-plus-outline" @click="addServiceTemplate">新增服务</el-button></div><el-checkbox-group v-model="selectedServices" class="service-picker-list"><el-checkbox v-for="name in filteredServiceTemplates" :key="name" :label="name">{{ name }}</el-checkbox></el-checkbox-group><div slot="footer"><el-button @click="appendSelectedServices">追加到输入框</el-button><el-button type="primary" @click="replaceWithSelectedServices">覆盖输入框</el-button></div></el-dialog>
-    <el-dialog :title="precheckForRelease ? '确认发布到预发环境' : '发布前仅检查'" :visible.sync="precheckVisible" width="820px" append-to-body><div v-if="precheckForRelease" class="precheck-release-summary"><span>检查通过 {{ passedPrecheckCount }} 个，未通过 {{ failedPrecheckCount }} 个</span><span class="pre-release-environment">发布环境：预发环境</span></div><el-table :data="precheckRows" class="data-table compact-table" max-height="420"><el-table-column prop="service" label="服务名称" min-width="210" show-overflow-tooltip /><el-table-column prop="target" label="检查对象" width="110" /><el-table-column prop="check" label="检查项" width="130" /><el-table-column label="结果" width="90"><template slot-scope="{ row }"><el-tag size="mini" :type="row.ok ? 'success' : 'danger'">{{ row.ok ? '通过' : '失败' }}</el-tag></template></el-table-column><el-table-column prop="message" label="说明" min-width="250" show-overflow-tooltip /></el-table><div slot="footer"><el-button @click="precheckVisible = false">{{ precheckForRelease ? '取消' : '关闭' }}</el-button><el-button v-if="precheckForRelease" type="danger" :loading="submitting" :disabled="!passedPrecheckCount" @click="confirmPrecheckRelease">{{ failedPrecheckCount ? `跳过 ${failedPrecheckCount} 个未通过服务，确认发布 ${passedPrecheckCount} 个` : `确认发布 ${passedPrecheckCount} 个服务` }}</el-button></div></el-dialog>
-    <el-dialog :title="`发布批次 ${detail.batch_no || detail.id || ''}`" :visible.sync="detailVisible" width="1120px" append-to-body @close="stopDetailRefresh"><div class="detail-summary">{{ typeLabel(detail.release_type) }} · {{ detail.branch }} · 发布耗时 {{ detail.duration_label || '-' }} · 下发间隔 {{ detail.interval_seconds }} 秒 · 执行中日志每 30 秒自动刷新</div><el-table v-loading="detailLoading" :data="detail.items || []" max-height="310" class="data-table compact-table"><el-table-column prop="sequence" label="#" width="60" /><el-table-column prop="job_name" label="Jenkins Job" min-width="220" show-overflow-tooltip /><el-table-column label="状态" width="100"><template slot-scope="{ row }"><el-tag size="mini" :type="itemStatusType(row.status)">{{ itemStatusLabel(row.status) }}</el-tag></template></el-table-column><el-table-column prop="http_status" label="HTTP" width="80" /><el-table-column label="构建号" width="90"><template slot-scope="{ row }">{{ row.jenkins_build_number ? `#${row.jenkins_build_number}` : '-' }}</template></el-table-column><el-table-column prop="jenkins_result" label="Jenkins结果" width="120" /><el-table-column label="Jenkins 地址" min-width="160" show-overflow-tooltip><template slot-scope="{ row }"><a v-if="row.jenkins_build_url || row.jenkins_queue_url" :href="row.jenkins_build_url || row.jenkins_queue_url" target="_blank" rel="noopener">打开 Jenkins</a><span v-else>-</span></template></el-table-column><el-table-column label="日志" width="90"><template slot-scope="{ row }"><el-button v-if="row.jenkins_build_url || row.jenkins_build_number" type="text" @click="showJenkinsConsole(row)">控制台</el-button><span v-else>-</span></template></el-table-column><el-table-column prop="response_message" label="结果" min-width="210" show-overflow-tooltip /></el-table><div class="log-heading"><span>执行日志</span><el-button size="mini" icon="el-icon-refresh" :loading="detailLoading" @click="refreshDetail">刷新</el-button></div><pre v-loading="detailLoading" class="release-log-output">{{ formattedLogs }}</pre><div slot="footer"><el-button @click="detailVisible = false">关闭</el-button></div></el-dialog>
-    <el-dialog :title="consoleTitle" :visible.sync="consoleVisible" width="980px" append-to-body><pre v-loading="consoleLoading" class="jenkins-console-output">{{ consoleText }}</pre><div slot="footer"><el-button @click="consoleVisible = false">关闭</el-button></div></el-dialog>
+    <el-dialog title="应用服务输入说明" :visible.sync="helpVisible" width="560px" custom-class="release-mobile-dialog" append-to-body><div class="help-content"><p>一行填写一个 Jenkins Job 名称。支持直接从现有 `be_app.txt` 或 `fe_app.txt` 粘贴。</p><p>空行和以 `#` 开头的注释行会忽略；重复 Job 只会触发一次。</p><p>前端默认间隔 60 秒，后端默认间隔 20 秒；可按发布节奏调整。`mall-back` 后端发布会自动附带 `env=PRE` 参数。</p><p>页面显示 Jenkins 接口触发结果；点击发布记录中的“日志”可查看每个 Job 的 HTTP 状态与 Jenkins 队列地址。</p></div><div slot="footer"><el-button type="primary" @click="helpVisible = false">知道了</el-button></div></el-dialog>
+    <el-dialog :title="`选择${typeLabel(form.release_type)}服务`" :visible.sync="servicePickerVisible" width="1100px" custom-class="release-mobile-dialog" append-to-body><div class="service-picker-toolbar"><el-input v-model.trim="serviceKeyword" clearable prefix-icon="el-icon-search" placeholder="搜索服务名称" class="service-search" /><el-button icon="el-icon-circle-plus-outline" @click="addServiceTemplate">新增服务</el-button></div><el-checkbox-group v-model="selectedServices" class="service-picker-list"><el-checkbox v-for="name in filteredServiceTemplates" :key="name" :label="name">{{ name }}</el-checkbox></el-checkbox-group><div slot="footer"><el-button @click="appendSelectedServices">追加到输入框</el-button><el-button type="primary" @click="replaceWithSelectedServices">覆盖输入框</el-button></div></el-dialog>
+    <el-dialog :title="precheckForRelease ? '确认发布到预发环境' : '发布前仅检查'" :visible.sync="precheckVisible" width="820px" custom-class="release-mobile-dialog release-precheck-dialog" append-to-body>
+      <div v-if="precheckForRelease" class="precheck-release-summary"><span>检查通过 {{ passedPrecheckCount }} 个，未通过 {{ failedPrecheckCount }} 个</span><span class="pre-release-environment">发布环境：预发环境</span></div>
+      <el-table :data="precheckRows" class="data-table compact-table release-precheck-table" max-height="420"><el-table-column prop="service" label="服务名称" min-width="210" show-overflow-tooltip /><el-table-column prop="target" label="检查对象" width="110" /><el-table-column prop="check" label="检查项" width="130" /><el-table-column label="结果" width="90"><template slot-scope="{ row }"><el-tag size="mini" :type="row.ok ? 'success' : 'danger'">{{ row.ok ? '通过' : '失败' }}</el-tag></template></el-table-column><el-table-column prop="message" label="说明" min-width="250" show-overflow-tooltip /></el-table>
+      <div class="release-mobile-check-list"><article v-for="(row, index) in precheckRows" :key="`${row.service}-${row.check}-${index}`" class="release-mobile-check-card"><div><strong>{{ row.service }}</strong><p>{{ row.target }} · {{ row.check }}</p></div><el-tag size="mini" :type="row.ok ? 'success' : 'danger'">{{ row.ok ? '通过' : '失败' }}</el-tag><p class="release-mobile-card-message">{{ row.message || '-' }}</p></article></div>
+      <div slot="footer"><el-button @click="precheckVisible = false">{{ precheckForRelease ? '取消' : '关闭' }}</el-button><el-button v-if="precheckForRelease" type="danger" :loading="submitting" :disabled="!passedPrecheckCount" @click="confirmPrecheckRelease">{{ failedPrecheckCount ? `跳过 ${failedPrecheckCount} 个未通过服务，确认发布 ${passedPrecheckCount} 个` : `确认发布 ${passedPrecheckCount} 个服务` }}</el-button></div>
+    </el-dialog>
+    <el-dialog :title="`发布批次 ${detail.batch_no || detail.id || ''}`" :visible.sync="detailVisible" width="1120px" custom-class="release-mobile-dialog" append-to-body @close="stopDetailRefresh">
+      <div class="detail-summary">{{ typeLabel(detail.release_type) }} · {{ detail.branch }} · 发布耗时 {{ detail.duration_label || '-' }} · 下发间隔 {{ detail.interval_seconds }} 秒 · 执行中日志每 30 秒自动刷新</div>
+      <el-table v-loading="detailLoading" :data="detail.items || []" max-height="310" class="data-table compact-table release-detail-table"><el-table-column prop="sequence" label="#" width="60" /><el-table-column prop="job_name" label="Jenkins Job" min-width="220" show-overflow-tooltip /><el-table-column label="状态" width="100"><template slot-scope="{ row }"><el-tag size="mini" :type="itemStatusType(row.status)">{{ itemStatusLabel(row.status) }}</el-tag></template></el-table-column><el-table-column prop="http_status" label="HTTP" width="80" /><el-table-column label="构建号" width="90"><template slot-scope="{ row }">{{ row.jenkins_build_number ? `#${row.jenkins_build_number}` : '-' }}</template></el-table-column><el-table-column prop="jenkins_result" label="Jenkins结果" width="120" /><el-table-column label="Jenkins 地址" min-width="160" show-overflow-tooltip><template slot-scope="{ row }"><a v-if="row.jenkins_build_url || row.jenkins_queue_url" :href="row.jenkins_build_url || row.jenkins_queue_url" target="_blank" rel="noopener">打开 Jenkins</a><span v-else>-</span></template></el-table-column><el-table-column label="日志" width="90"><template slot-scope="{ row }"><el-button v-if="row.jenkins_build_url || row.jenkins_build_number" type="text" @click="showJenkinsConsole(row)">控制台</el-button><span v-else>-</span></template></el-table-column><el-table-column prop="response_message" label="结果" min-width="210" show-overflow-tooltip /></el-table>
+      <div v-loading="detailLoading" class="release-mobile-detail-list"><article v-for="row in detail.items || []" :key="row.id" class="release-mobile-detail-card"><div class="release-mobile-card-header"><strong>#{{ row.sequence }} {{ row.job_name }}</strong><el-tag size="mini" :type="itemStatusType(row.status)">{{ itemStatusLabel(row.status) }}</el-tag></div><dl class="release-mobile-card-details"><div><dt>HTTP</dt><dd>{{ row.http_status || '-' }}</dd></div><div><dt>构建号</dt><dd>{{ row.jenkins_build_number ? `#${row.jenkins_build_number}` : '-' }}</dd></div><div><dt>Jenkins 结果</dt><dd>{{ row.jenkins_result || '-' }}</dd></div><div><dt>Jenkins</dt><dd><a v-if="row.jenkins_build_url || row.jenkins_queue_url" :href="row.jenkins_build_url || row.jenkins_queue_url" target="_blank" rel="noopener">打开</a><span v-else>-</span></dd></div></dl><p class="release-mobile-card-message">{{ row.response_message || '-' }}</p><el-button v-if="row.jenkins_build_url || row.jenkins_build_number" type="text" @click="showJenkinsConsole(row)">查看控制台日志</el-button></article></div>
+      <div class="log-heading"><span>执行日志</span><el-button size="mini" icon="el-icon-refresh" :loading="detailLoading" @click="refreshDetail">刷新</el-button></div><pre v-loading="detailLoading" class="release-log-output">{{ formattedLogs }}</pre><div slot="footer"><el-button @click="detailVisible = false">关闭</el-button></div>
+    </el-dialog>
+    <el-dialog :title="consoleTitle" :visible.sync="consoleVisible" width="980px" custom-class="release-mobile-dialog" append-to-body><pre v-loading="consoleLoading" class="jenkins-console-output">{{ consoleText }}</pre><div slot="footer"><el-button @click="consoleVisible = false">关闭</el-button></div></el-dialog>
   </div>
 </template>
 
@@ -51,9 +79,9 @@ export default {
     load() { const requestId = ++this.listRequestId; const loadReleases = () => getPreReleases({ page: this.query.page, page_size: this.query.limit }); this.loading = true; loadReleases().then(res => { const activeBatchIds = (res.data.items || []).filter(item => ['queued', 'running'].includes(item.status)).map(item => item.id); if (!activeBatchIds.length) return res; return Promise.all(activeBatchIds.map(id => refreshPreReleaseJenkinsStatus(id).catch(() => null))).then(loadReleases) }).then(res => { if (requestId !== this.listRequestId) return; this.items = res.data.items || []; this.total = res.data.total || 0; this.scheduleRefresh() }).finally(() => { if (requestId === this.listRequestId) this.loading = false }) },
     scheduleRefresh() { clearTimeout(this.refreshTimer); if (this.items.some(item => ['queued', 'running'].includes(item.status))) this.refreshTimer = setTimeout(this.load, 30000) },
     changeReleaseType(type) { this.form.interval_seconds = type === 'frontend' ? this.defaults.frontend_interval_seconds : this.defaults.backend_interval_seconds; this.form.jobs_content = ''; this.selectedServices = [] },
-    fillServiceTemplate() { const services = this.serviceTemplates[this.form.release_type]; if (!services.length) return this.$message.warning('当前发布类型暂无服务模板'); this.$confirm(`确认填入${this.typeLabel(this.form.release_type)}模板？当前应用服务输入框内容将被覆盖。`, '确认填入模板', { confirmButtonText: '确认填入', cancelButtonText: '取消', type: 'warning' }).then(() => { this.form.jobs_content = services.join('\n') }).catch(() => {}) },
+    fillServiceTemplate() { const services = this.serviceTemplates[this.form.release_type]; if (!services.length) return this.$message.warning('当前发布类型暂无服务模板'); this.$confirm(`确认填入${this.typeLabel(this.form.release_type)}模板？当前应用服务输入框内容将被覆盖。`, '确认填入模板', { confirmButtonText: '确认填入', cancelButtonText: '取消', type: 'warning', customClass: 'release-mobile-message-box' }).then(() => { this.form.jobs_content = services.join('\n') }).catch(() => {}) },
     openServicePicker() { this.serviceKeyword = ''; this.selectedServices = this.parsedJobs.filter(name => this.serviceTemplates[this.form.release_type].includes(name)); this.servicePickerVisible = true },
-    addServiceTemplate() { this.$prompt(`输入要加入${this.typeLabel(this.form.release_type)}模板的服务名称`, '新增发布服务', { confirmButtonText: '新增', cancelButtonText: '取消', inputPlaceholder: '例如 recovery-new-service', inputValidator: value => (value && value.trim() ? true : '请输入服务名称') }).then(({ value }) => createReleaseServiceTemplate({ release_type: this.form.release_type, service_name: value.trim() })).then(() => this.loadServiceTemplates()).then(() => this.$message.success('服务已加入模板')).catch(() => {}) },
+    addServiceTemplate() { this.$prompt(`输入要加入${this.typeLabel(this.form.release_type)}模板的服务名称`, '新增发布服务', { confirmButtonText: '新增', cancelButtonText: '取消', inputPlaceholder: '例如 recovery-new-service', inputValidator: value => (value && value.trim() ? true : '请输入服务名称'), customClass: 'release-mobile-message-box' }).then(({ value }) => createReleaseServiceTemplate({ release_type: this.form.release_type, service_name: value.trim() })).then(() => this.loadServiceTemplates()).then(() => this.$message.success('服务已加入模板')).catch(() => {}) },
     appendSelectedServices() { const merged = [...new Set([...this.parsedJobs, ...this.selectedServices])]; this.form.jobs_content = merged.join('\n'); this.servicePickerVisible = false },
     replaceWithSelectedServices() { this.form.jobs_content = this.selectedServices.join('\n'); this.servicePickerVisible = false },
     showJenkinsConsole(row) { this.consoleVisible = true; this.consoleLoading = true; this.consoleTitle = `${row.job_name} ${row.jenkins_build_number ? `#${row.jenkins_build_number}` : ''} 控制台日志`; this.consoleText = ''; getPreReleaseJenkinsConsole(row.id).then(res => { const data = res.data || {}; this.consoleTitle = `${data.job_name || row.job_name} ${data.build_number ? `#${data.build_number}` : ''} 控制台日志`; this.consoleText = data.console || '暂无日志内容' }).finally(() => { this.consoleLoading = false }) },
@@ -73,4 +101,68 @@ export default {
 
 <style scoped>
 .release-form, .history-section { border-top: 1px solid #e7edf5; margin-top: 20px; padding-top: 20px; }.form-section-title, .section-heading h3 { color: #253858; font-size: 16px; font-weight: 600; margin: 0; }.release-options { display: grid; gap: 20px; grid-template-columns: minmax(260px, 1.35fr) minmax(220px, 1fr) minmax(170px, .55fr); max-width: 920px; }.release-options ::v-deep .el-form-item { margin-bottom: 18px; }.release-options ::v-deep .el-input-number { width: 100%; }.help-button { margin-left: 3px; padding: 0; }.template-actions { display: flex; gap: 12px; justify-content: flex-start; margin-bottom: 10px; }.template-actions ::v-deep .el-button { min-width: 150px; }.service-picker-toolbar { display: flex; gap: 12px; margin-bottom: 12px; }.service-search { flex: 1; }.service-picker-list { display: grid; gap: 10px 18px; grid-template-columns: repeat(4, minmax(0, 1fr)); max-height: 420px; overflow: auto; padding: 4px 2px; }.service-picker-list ::v-deep .el-checkbox { margin-right: 0; white-space: nowrap; }.input-hint, .section-heading span { color: #8492a6; font-size: 13px; line-height: 20px; }.input-hint { margin-top: 7px; }.release-actions { display: flex; gap: 10px; margin-top: 4px; }.section-heading { align-items: baseline; display: flex; gap: 12px; margin-bottom: 14px; }.help-content { color: #52627a; line-height: 1.75; }.help-content p { margin: 0 0 10px; }.precheck-release-summary { align-items: center; display: flex; justify-content: space-between; margin-bottom: 14px; }.pre-release-environment { color: #e05252; font-weight: 600; }.detail-summary { color: #66758c; margin-bottom: 14px; }.log-heading { align-items: center; color: #253858; display: flex; font-weight: 600; justify-content: space-between; margin: 18px 0 8px; }.release-log-output, .jenkins-console-output { background: #1f2d35; color: #d8e2ea; font: 13px/1.7 Consolas, Monaco, monospace; margin: 0; overflow: auto; padding: 14px; white-space: pre-wrap; word-break: break-word; }.release-log-output { max-height: 270px; }.jenkins-console-output { min-height: 420px; max-height: 620px; }@media (max-width: 1100px) { .service-picker-list { grid-template-columns: repeat(3, minmax(0, 1fr)); } }@media (max-width: 900px) { .release-options { gap: 0; grid-template-columns: 1fr; }.template-actions, .service-picker-toolbar { flex-wrap: wrap; }.section-heading { align-items: flex-start; flex-direction: column; gap: 4px; }.precheck-release-summary { align-items: flex-start; flex-direction: column; gap: 6px; } }
+</style>
+
+<style scoped>
+.release-mobile-list, .release-mobile-check-list, .release-mobile-detail-list { display: none; }
+
+@media (max-width: 991px) {
+  .page-shell { padding: 16px; }
+  .page-heading { align-items: flex-start; flex-direction: column; gap: 12px; margin-bottom: 14px; }
+  .page-heading > .el-button { min-height: 40px; width: 100%; }
+  .release-form, .history-section { margin-top: 16px; padding-top: 16px; }
+  .release-form ::v-deep .el-radio-group { display: flex; width: 100%; }
+  .release-form ::v-deep .el-radio-button { flex: 1; }
+  .release-form ::v-deep .el-radio-button__inner { width: 100%; }
+  .template-actions, .release-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .template-actions ::v-deep .el-button { min-width: 0; width: 100%; }
+  .release-actions ::v-deep .el-button { margin-left: 0; min-height: 42px; width: 100%; }
+  .release-history-section > .data-table { display: none; }
+  .release-precheck-table, .release-detail-table { display: none; }
+  .release-mobile-list { display: grid; gap: 12px; }
+  .release-mobile-check-list, .release-mobile-detail-list { display: grid; gap: 10px; }
+  .release-mobile-card { background: #fff; border: 1px solid #e7edf5; border-radius: 6px; padding: 14px; }
+  .release-mobile-check-card, .release-mobile-detail-card { background: #fff; border: 1px solid #e7edf5; border-radius: 6px; padding: 12px; }
+  .release-mobile-check-card { align-items: flex-start; display: grid; gap: 8px; grid-template-columns: minmax(0, 1fr) auto; }
+  .release-mobile-check-card strong, .release-mobile-detail-card strong { color: #253858; font-size: 14px; word-break: break-word; }
+  .release-mobile-check-card p { color: #8492a6; font-size: 12px; margin: 4px 0 0; }
+  .release-mobile-card-header, .release-mobile-card-meta { align-items: center; display: flex; justify-content: space-between; gap: 10px; }
+  .release-mobile-card-header strong { color: #253858; font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .release-mobile-card-meta { color: #66758c; font-size: 13px; justify-content: flex-start; margin-top: 9px; }
+  .release-mobile-card-service { color: #34415a; font-size: 14px; line-height: 21px; margin-top: 10px; word-break: break-word; }
+  .release-mobile-card-details { display: grid; gap: 10px 14px; grid-template-columns: 1fr 1fr; margin: 14px 0; }
+  .release-mobile-card-details div { min-width: 0; }
+  .release-mobile-card-details dt { color: #8492a6; font-size: 12px; margin-bottom: 3px; }
+  .release-mobile-card-details dd { color: #52627a; font-size: 13px; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .release-mobile-detail-button { min-height: 40px; width: 100%; }
+  .release-mobile-card-message { color: #52627a; font-size: 13px; line-height: 20px; margin: 0; overflow-wrap: anywhere; }
+  .release-mobile-check-card .release-mobile-card-message { grid-column: 1 / -1; }
+  .release-mobile-empty { border: 1px dashed #dce3ee; color: #8492a6; font-size: 13px; padding: 32px 16px; text-align: center; }
+  .release-history-section ::v-deep .pagination-container { display: flex; justify-content: center; margin-top: 18px; }
+  .service-picker-list { gap: 12px; grid-template-columns: repeat(2, minmax(0, 1fr)); max-height: calc(100vh - 270px); }
+  .service-picker-list ::v-deep .el-checkbox { overflow: hidden; text-overflow: ellipsis; }
+  .detail-summary, .log-heading { align-items: flex-start; flex-direction: column; gap: 10px; }
+  .release-log-output { max-height: 40vh; }
+  .jenkins-console-output { min-height: 48vh; max-height: 62vh; }
+}
+
+@media (max-width: 390px) {
+  .template-actions, .release-actions { grid-template-columns: 1fr; }
+  .service-picker-list { grid-template-columns: 1fr; }
+}
+</style>
+
+<style>
+@media (max-width: 991px) {
+  .release-mobile-dialog { margin: 12px auto !important; width: calc(100% - 24px) !important; }
+  .release-mobile-dialog .el-dialog__body { padding: 16px; }
+  .release-mobile-dialog .el-dialog__footer { padding: 10px 16px 16px; }
+  .release-mobile-dialog .service-picker-toolbar { align-items: stretch; flex-wrap: wrap; }
+  .release-mobile-dialog .service-search { flex-basis: 100%; }
+  .release-mobile-dialog .service-picker-toolbar > .el-button { width: 100%; }
+  .release-precheck-dialog .el-dialog__footer { display: flex; flex-wrap: wrap; gap: 10px; justify-content: flex-end; }
+  .release-precheck-dialog .el-dialog__footer .el-button { margin-left: 0; min-height: 40px; }
+  .release-precheck-dialog .el-dialog__footer .el-button:last-child { flex: 1 1 100%; height: auto; line-height: 18px; white-space: normal; }
+  .release-mobile-message-box { width: calc(100% - 32px); }
+}
 </style>
