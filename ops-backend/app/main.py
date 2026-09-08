@@ -1,6 +1,7 @@
 from contextlib import asynccontextmanager
 import logging
 import time
+from ipaddress import ip_address
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -73,9 +74,24 @@ def _module_for_path(path: str) -> str:
     return "认证"
 
 
+def _client_ip(request: Request) -> str:
+    """Return the original client IP forwarded by the trusted frontend proxy."""
+    forwarded_for = request.headers.get("X-Forwarded-For", "")
+    for value in forwarded_for.split(","):
+        candidate = value.strip()
+        if not candidate:
+            continue
+        try:
+            return str(ip_address(candidate))
+        except ValueError:
+            continue
+    return request.client.host if request.client else ""
+
+
 @app.middleware("http")
 async def write_operation_log(request: Request, call_next):
     started_at = time.perf_counter()
+    client_ip = _client_ip(request)
     try:
         response = await call_next(request)
     except Exception:
@@ -98,7 +114,7 @@ async def write_operation_log(request: Request, call_next):
             action=request.url.path.rsplit("/", 1)[-1] or request.method,
             method=request.method,
             path=request.url.path,
-            client_ip=request.client.host if request.client else "",
+            client_ip=client_ip,
             status_code=response.status_code,
             detail="",
             create_user=audit_user_id,
@@ -118,7 +134,7 @@ async def write_operation_log(request: Request, call_next):
         request.url.path,
         response.status_code,
         audit_username or "anonymous",
-        request.client.host if request.client else "",
+        client_ip,
         (time.perf_counter() - started_at) * 1000,
     )
     return response
