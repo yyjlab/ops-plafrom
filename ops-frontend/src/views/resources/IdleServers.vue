@@ -23,7 +23,7 @@
         <el-table-column prop="memory_usage_avg" label="30天平均内存" width="150"><template slot-scope="{ row }">{{ formatPercent(row.memory_usage_avg) }}</template></el-table-column>
         <el-table-column label="命中条件" width="130"><template slot-scope="{ row }">{{ criteriaLabel(row.trigger_criteria) }}</template></el-table-column>
         <el-table-column label="处理状态" width="110"><template slot-scope="{ row }"><el-tag size="mini" :type="statusType(row.status)">{{ statusLabel(row.status) }}</el-tag></template></el-table-column>
-        <el-table-column label="数据更新时间" width="175"><template slot-scope="{ row }">{{ row.metric_update_time || '-' }}</template></el-table-column>
+        <el-table-column label="最后采集时间" width="175"><template slot-scope="{ row }">{{ row.metric_sample_time || row.metric_update_time || '-' }}</template></el-table-column>
         <el-table-column label="操作" width="110" fixed="right"><template slot-scope="{ row }"><el-button v-if="row.status === 'pending'" type="text" @click="confirm(row)">确认闲置</el-button><span v-else>-</span></template></el-table-column>
       </el-table>
       <pagination v-show="total" :total="total" :page.sync="query.page" :limit.sync="query.limit" @pagination="load" />

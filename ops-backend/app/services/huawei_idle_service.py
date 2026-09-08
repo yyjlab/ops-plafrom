@@ -30,25 +30,6 @@ class HuaweiIdleService:
         HuaweiEcsService().validate_settings()
         if not 0 <= settings.huawei_idle_threshold_percent <= 100:
             raise ValueError("HUAWEI_IDLE_THRESHOLD_PERCENT 必须在 0 到 100 之间")
-        if settings.huawei_idle_sync_interval_days < 1:
-            raise ValueError("HUAWEI_IDLE_SYNC_INTERVAL_DAYS 必须大于等于 1")
-
-    @staticmethod
-    def should_run() -> bool:
-        db = SessionLocal()
-        try:
-            latest = db.query(CloudServerMetric.sample_time).order_by(CloudServerMetric.sample_time.desc()).first()
-            if not latest or not latest[0]:
-                return True
-            unsynced_server_exists = (
-                db.query(CloudServer.id)
-                .outerjoin(CloudServerMetric, CloudServerMetric.server_id == CloudServer.id)
-                .filter(CloudServer.is_active == 1, CloudServer.status == "ACTIVE", CloudServerMetric.id.is_(None))
-                .first()
-            )
-            return bool(unsynced_server_exists) or latest[0] <= beijing_now() - timedelta(days=settings.huawei_idle_sync_interval_days)
-        finally:
-            db.close()
 
     @staticmethod
     def _metric_instance_id(metric: Any) -> str:

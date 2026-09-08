@@ -85,6 +85,7 @@ class ResourceService:
                         "cpu_usage_avg": discovery.cpu_usage_avg,
                         "memory_usage_avg": discovery.memory_usage_avg,
                         "status": discovery.status,
+                        "metric_sample_time": format_datetime(metric.sample_time) if metric else "",
                         "metric_update_time": format_datetime(metric.update_time) if metric else "",
                         "confirm_expire_time": format_datetime(discovery.confirm_expire_time),
                         "trigger_criteria": discovery.trigger_criteria,

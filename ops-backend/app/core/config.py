@@ -72,7 +72,6 @@ class Settings(BaseSettings):
     huawei_ecs_page_size: int = 200
     huawei_idle_sync_enabled: bool = True
     huawei_idle_threshold_percent: float = 30
-    huawei_idle_sync_interval_days: int = 3
     operation_log_retention_days: int = 31
     operation_log_cleanup_enabled: bool = True
 

@@ -21,6 +21,6 @@ python3 manage.py
 
 预发环境发布通过 `JENKINS_PRE_URL`、`JENKINS_PRE_USERNAME` 与 `JENKINS_PRE_API_TOKEN` 配置。页面提交一行一个 Job 的列表后，后端逐个调用 Jenkins 并将批次、服务明细及执行日志写入 `release_batch`、`release_item`、`release_log`。前端默认间隔由 `JENKINS_PRE_FRONTEND_INTERVAL_SECONDS`（默认 60 秒）控制，后端默认间隔由 `JENKINS_PRE_BACKEND_INTERVAL_SECONDS`（默认 20 秒）控制。旧的 `JENKINS_PRE_PASSWORD` 仍兼容读取，但建议改用 API Token。
 
-闲置主机发现使用 CES 查询有效运行中 ECS 最近 30 个完整日的 CPU 与内存日均值，每台主机仅覆盖更新一条当前聚合结果，不保存指标快照。指标表仅保存 CPU/内存平均值、有效样本数、数据完整状态和最后同步时间。调度器每天 `02:00` 检查，距上次成功采集满 `HUAWEI_IDLE_SYNC_INTERVAL_DAYS`（默认 3）天后执行；管理员也可在页面手动同步。默认按内存平均利用率不高于 `HUAWEI_IDLE_THRESHOLD_PERCENT`（默认 30）筛选，可切换 CPU。确认闲置后，该主机在 CPU 和内存入口均隐藏 30 天。
+闲置主机发现使用 CES 查询有效运行中 ECS 最近 30 个完整日的 CPU 与内存日均值，每台主机仅覆盖更新一条当前聚合结果，不保存指标快照。指标表仅保存 CPU/内存平均值、有效样本数、数据完整状态和最后采集时间。调度器每天 `02:00` 固定采集；管理员也可在页面手工额外同步，手工同步不会影响次日定时采集。默认按内存平均利用率不高于 `HUAWEI_IDLE_THRESHOLD_PERCENT`（默认 30）筛选，可切换 CPU。确认闲置后，该主机在 CPU 和内存入口均隐藏 30 天。
 
 任务计划支持内联 `Shell` 与 `Python` 脚本。脚本会以 UTF-8 临时文件执行，执行命令必须包含 `${script_path}`：Shell 默认 `bash ${script_path}`，Python 默认 `python ${script_path}`。每次执行日志会保存脚本内容的 SHA-256 摘要。
