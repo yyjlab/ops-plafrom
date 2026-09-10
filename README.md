@@ -55,6 +55,11 @@
 
 ```text
 ops-platform/
+├── AGENTS.md                       # Agent 工作契约、安全边界和完成定义
+├── CLAUDE.md                       # Claude Code 对 AGENTS.md 的原生导入入口
+├── ARCHITECTURE.md                 # 系统架构与关键工作流
+├── PLANS.md                        # 复杂任务 ExecPlan 规范
+├── docs/                           # 约束、验证、审查、运行手册和决策记录
 ├── docker-compose.yml              # 生产 Compose：backend + frontend
 ├── docker-compose.dev.yml          # 本地开发 Compose
 ├── kubeconfig/                     # 本地或部署时挂载的 kubeconfig（不提交）
@@ -79,6 +84,24 @@ ops-platform/
     ├── Dockerfile                  # Node 构建 + Nginx 静态站点镜像
     └── package.json
 ```
+
+## 开发协作（Harness）
+
+本仓库采用 `目标/验收 → 决策 → 架构与约束 → 小步实现 → 验证 → 运行观测 → 复盘 → 更新约束` 的工作闭环。开始修改前先阅读根目录规则，再读取目标子项目中距离代码最近的 `AGENTS.md` 和 `ARCHITECTURE.md`。
+
+| 文档 | 用途 |
+| --- | --- |
+| [AGENTS.md](AGENTS.md) | 仓库级工作契约、高风险边界、ExecPlan 触发条件和完成定义。 |
+| [CLAUDE.md](CLAUDE.md) | Claude Code 兼容入口，通过原生导入复用同一份 Agent 约束。 |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | 系统上下文、模块边界、关键数据流和部署约束。 |
+| [PLANS.md](PLANS.md) | 复杂或高风险任务的计划格式、更新要求和归档方式。 |
+| [docs/constraints.md](docs/constraints.md) | 长期不变量、保护措施及对应验证证据。 |
+| [docs/verification-guide.md](docs/verification-guide.md) | 按风险选择静态检查、测试、构建和人工验收。 |
+| [docs/code-review.md](docs/code-review.md) | Review 严重度、检查顺序和发布专项检查。 |
+| [docs/operations-runbook.md](docs/operations-runbook.md) | 上线后的观测、故障定位、停止与恢复边界。 |
+| [docs/decisions/README.md](docs/decisions/README.md) | 跨任务长期架构决策的 ADR 记录方式。 |
+
+跨前后端或数据库、涉及生产发布和外部写操作、需要多个里程碑的任务，应先在 `docs/exec-plans/active/` 创建 ExecPlan，实施中持续更新决策和证据，完成后归档到 `docs/exec-plans/completed/`。普通小改动可以在开发记录或 PR 中完成同样的闭环。
 
 ## 技术栈
 

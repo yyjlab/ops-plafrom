@@ -1,0 +1,73 @@
+# 系统架构
+
+本文描述 `ops-platform` 的稳定边界与主要数据流。具体使用和部署参数见 [README.md](README.md)，不可破坏的不变量见 [docs/constraints.md](docs/constraints.md)。
+
+## 系统上下文
+
+```text
+Browser
+  -> Nginx / Vue SPA (ops-frontend)
+      -> /dev-api 或 /prod-api
+          -> FastAPI (ops-backend)
+              -> MySQL
+              -> Jenkins
+              -> Kubernetes API
+              -> Huawei Cloud ECS / CES / SWR
+              -> RabbitMQ
+```
+
+前端提供操作界面和状态展示，不是权限边界。后端负责认证授权、输入校验、业务编排、状态持久化、审计和外部系统访问。
+
+## 代码边界
+
+- `ops-frontend/src/views/`：页面和交互状态。
+- `ops-frontend/src/api/`：按领域封装 HTTP 接口。
+- `ops-frontend/src/utils/request.js`：统一鉴权、错误和响应处理。
+- `ops-backend/app/api/`：FastAPI 路由、依赖和响应适配。
+- `ops-backend/app/services/`：发布、Kubernetes、资源、MQ、通知和调度逻辑。
+- `ops-backend/app/schemas/`：请求与响应数据模型。
+- `ops-backend/app/models/`：SQLAlchemy 持久化模型。
+- `ops-backend/app/db/`：数据库连接与初始化。
+- `ops-backend/app/sql/`：新环境完整结构和已有环境增量 SQL。
+
+更细的模块说明见 [ops-frontend/ARCHITECTURE.md](ops-frontend/ARCHITECTURE.md) 与 [ops-backend/ARCHITECTURE.md](ops-backend/ARCHITECTURE.md)。
+
+## 关键工作流
+
+### 认证与审计
+
+浏览器携带平台 Token；后端依赖解析用户并执行角色校验。HTTP 中间件在业务响应完成后写入操作日志，记录用户、模块、路径、状态码、客户端 IP 和耗时。审计写入失败会记录后端错误，但不会覆盖原业务响应。
+
+### 应用发布
+
+预发和生产发布由发布模板、发布前检查、批次和明细组成。后端负责触发 Jenkins、轮询构建结果；生产后端镜像发布还会调用 Kubernetes 并观察滚动发布状态。批次状态必须由所有明细的终态汇总，查看日志只能刷新状态，不能凭查看动作直接判定成功。
+
+### 容器观测
+
+后端使用环境对应的 Kubernetes 配置读取 Pod、资源配置和日志。查询与日志读取是只读操作；发布、删除 Pod 和回滚属于独立的高风险写操作。
+
+### 定时任务与资源同步
+
+FastAPI lifespan 启动任务、资源和审计三个进程内调度器。资源同步默认在 Asia/Shanghai 时区运行：ECS 清单每日 01:00，闲置主机数据每日 02:00；审计清理默认每日 03:30，MQ 批次清理默认每日 03:40。调度器与 Web 进程同生共死，因此生产后端默认只能运行一个副本。
+
+### MQ 批量投递
+
+批次与逐条结果先持久化，再由后台流程按间隔发送。停止操作只阻止尚未下发的消息；已发布到 RabbitMQ 的消息不可由平台撤回。平台不自动重试失败消息，也不能把 broker 接收等同于消费者业务成功。
+
+## 数据与状态
+
+- MySQL 是平台配置、批次、任务、审计和同步快照的事实来源。
+- Jenkins、Kubernetes、华为云和 RabbitMQ 是外部实时状态来源；平台缓存必须保留采集时间和来源语义。
+- 时间在后端按 `Asia/Shanghai` 处理，API 输出格式保持一致。
+- 批次和任务采用明确的进行中与终态；终态不可因普通刷新回退到进行中。
+
+## 部署约束
+
+- 本地使用 `docker-compose.dev.yml` 或分别启动前后端。
+- 生产式部署使用根目录 `docker-compose.yml`；Nginx 对外提供 SPA 与 API 代理。
+- `/health` 只说明 FastAPI 进程可响应，不证明 MySQL 和所有外部系统均可用。
+- 生产配置由环境变量或受控系统配置提供，不能提交真实凭据。
+
+## 扩展原则
+
+新增能力时优先沿现有领域增加 `view -> api wrapper -> FastAPI route -> service -> model/external client` 的闭环。跨领域共享代码只放真正稳定的协议、时间、鉴权和基础设施能力；不要让页面直接拼接后端地址，也不要让路由层承载长流程编排。

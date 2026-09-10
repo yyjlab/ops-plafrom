@@ -1,0 +1,92 @@
+# ExecPlan 规范
+
+ExecPlan 是复杂或高风险工作的可执行记录，使不了解上下文的人仅凭仓库内容也能继续推进、验证和恢复。触发条件见 [AGENTS.md](AGENTS.md)。
+
+## 生命周期
+
+1. 在 `docs/exec-plans/active/YYYY-MM-DD-short-name.md` 创建计划。
+2. 实施期间持续更新 `Progress`、`Surprises`、`Decision Log` 和验证证据。
+3. 需求变化时先修订验收、范围和计划，再继续实现。
+4. 完成后填写 `Outcomes` 与复盘，将文件移动至 `docs/exec-plans/completed/`。
+5. 若形成长期规则，同步更新 `AGENTS.md`、架构、约束、验证或运行手册。
+
+## 写作要求
+
+- 自包含：解释目标、相关模块、术语和关键路径，不依赖聊天记录。
+- 可验证：每个里程碑都有可观察结果和具体命令。
+- 可恢复：注明幂等性、失败后的安全重试方式和外部副作用。
+- 面向结果：记录用户能观察到的行为，不只罗列代码文件。
+- 保持更新：计划与实现不一致时，以修订计划并记录原因的方式解决。
+
+## 模板
+
+```markdown
+# <可观察成果>
+
+- 状态：active | blocked | completed
+- 创建：YYYY-MM-DDTHH:mm:ss+08:00
+- 更新：YYYY-MM-DDTHH:mm:ss+08:00
+- 负责人：<姓名或角色>
+
+## Purpose / 验收
+
+说明用户目标、当前问题、完成后可观察到什么。
+
+## Scope / 非目标
+
+列出修改范围、明确不做的内容和兼容要求。
+
+## Context / 架构与约束
+
+说明入口、调用链、数据模型、权限、外部系统和必须遵守的不变量。
+
+## Progress
+
+- [ ] YYYY-MM-DD HH:mm 完成项或待办项
+
+## Surprises & Discoveries
+
+记录与预期不同的事实、证据和影响。
+
+## Decision Log
+
+- YYYY-MM-DD：决定；原因；未采用方案。
+
+## Plan / 小步实现
+
+按可独立验证的步骤描述修改顺序。
+
+## Milestones
+
+每个里程碑写明产物和验收信号。
+
+## Concrete Steps
+
+列出工作目录、命令和预期结果；不得包含真实凭据。
+
+## Validation
+
+列出静态检查、测试、构建、人工验收及跳过项。
+
+## Runtime Observation
+
+列出上线后日志、指标、审计、状态查询和观察窗口。
+
+## Idempotence & Recovery
+
+说明哪些步骤可安全重跑，失败时如何停止、恢复或回退。
+
+## Outcomes & Retrospective
+
+完成情况、偏差、遗留风险、后续动作，以及需要更新的长期约束。
+
+## Artifacts & Interfaces
+
+列出关键文件、API、SQL、配置、截图或日志证据。
+
+## Revision History
+
+- YYYY-MM-DD：创建计划。
+```
+
+模板中的占位符必须在执行前替换。计划不得记录密钥、生产消息正文或未脱敏日志。
