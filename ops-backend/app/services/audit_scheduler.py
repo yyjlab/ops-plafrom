@@ -40,10 +40,22 @@ def cleanup_mq_publish_batches() -> int:
 
 def start_scheduler() -> None:
     if settings.operation_log_cleanup_enabled:
-        _scheduler.add_job(cleanup_operation_logs, CronTrigger(hour=3, minute=30), id="operation_log_cleanup", replace_existing=True, misfire_grace_time=3600)
+        _scheduler.add_job(
+            cleanup_operation_logs,
+            CronTrigger(hour=3, minute=30, timezone="Asia/Shanghai"),
+            id="operation_log_cleanup",
+            replace_existing=True,
+            misfire_grace_time=3600,
+        )
     else:
         logger.info("Operation log cleanup is disabled")
-    _scheduler.add_job(cleanup_mq_publish_batches, CronTrigger(hour=3, minute=40), id="mq_publish_cleanup", replace_existing=True, misfire_grace_time=3600)
+    _scheduler.add_job(
+        cleanup_mq_publish_batches,
+        CronTrigger(hour=3, minute=40, timezone="Asia/Shanghai"),
+        id="mq_publish_cleanup",
+        replace_existing=True,
+        misfire_grace_time=3600,
+    )
     if not _scheduler.running:
         _scheduler.start()
     logger.info("Operation log cleanup scheduled daily at 03:30 Asia/Shanghai, retention_days=%s", settings.operation_log_retention_days)
