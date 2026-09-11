@@ -11,7 +11,7 @@
 | 数据库 | 新旧环境结构均可升级 | 完整 schema + 独立增量 SQL | SQL 审查、本地 MySQL 演练、升级后查询 |
 | 事务 | 失败不留下半完成写入 | 明确事务边界、异常 rollback、finally close | 失败路径测试、数据库状态检查 |
 | 长流程 | 批次由逐项终态汇总 | 原子状态更新、完成时间、终态不回退 | 批次详情、执行日志、状态转换测试 |
-| Jenkins | 触发成功不等于构建成功 | 保存构建号并轮询明确 result | Jenkins URL、构建号、批次明细 |
+| Jenkins | 触发成功不等于构建成功；构建只能按 queue ID 归属 | 分别保存 queue/build URL，按 queue ID 精确关联并轮询明确 result | queue ID、Jenkins URL、构建号、批次明细 |
 | Kubernetes | 发布成功要求 Deployment 与 Pod 就绪 | generation、replica、Pod readiness、超时联合判定 | 发布日志、Pod 明细、Deployment 状态 |
 | MQ | broker 接收不等于消费成功 | 逐项 publisher confirm；不隐式重试 | MQ 批次计数、失败原因、审计记录 |
 | 调度 | 一个计划只执行一次 | 生产后端单实例；扩容前引入分布式协调 | Compose 副本数、启动日志、任务日志 |
@@ -28,6 +28,7 @@
 - “停止后续下发”只停止尚未触发的服务，不中止已运行的 Jenkins 构建，也不自动回滚。
 - 生产后端发布完成必须有有限等待；超时进入失败或明确的未知状态，不能无限等待。
 - 日志查看或页面刷新可以同步外部状态，但不能仅因用户打开弹窗就把批次标记为成功。
+- 同一 Jenkins Job 可能被连续或并发触发，禁止使用 Job、分支、最近构建号或近似时间推断构建归属；无法按 queue ID 确认时应继续等待或明确失败。
 
 ## 数据边界
 
