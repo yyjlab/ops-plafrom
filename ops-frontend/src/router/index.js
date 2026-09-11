@@ -60,6 +60,12 @@ export const asyncRoutes = [
     ]
   },
   {
+    path: '/database', component: Layout, name: 'Database', redirect: '/database/slow-queries', alwaysShow: true,
+    meta: { title: '数据库', icon: 'database', roles: adminOnly }, children: [
+      { path: 'slow-queries', name: 'SlowQueryDemo', component: () => import('@/views/database/SlowQueryDemo'), meta: { title: '慢 SQL 治理（Demo）', icon: 'mysql', roles: adminOnly }}
+    ]
+  },
+  {
     path: '/system', component: Layout, name: 'System', redirect: '/system/users', alwaysShow: true,
     meta: { title: '系统管理', icon: 'manage', roles: adminOnly }, children: [
       { path: 'config', name: 'SystemConfig', component: () => import('@/views/system/SystemConfig'), meta: { title: '系统配置', icon: 'manage', roles: adminOnly }},
