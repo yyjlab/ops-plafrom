@@ -614,11 +614,19 @@ class SlowQuerySyncService:
                 seen_keys.add(item["source_key"])
                 pending.append(item)
 
+            sample_candidates: dict[str, dict[str, Any]] = {}
+            for item in parsed:
+                current = sample_candidates.get(item["fingerprint"])
+                if current is None or item["sample_occurred_at"] > current["sample_occurred_at"]:
+                    sample_candidates[item["fingerprint"]] = item
+
             fingerprint_samples: dict[str, dict[str, Any]] = {}
             for item in pending:
-                fingerprint_samples.setdefault(item["fingerprint"], item)
+                current = fingerprint_samples.get(item["fingerprint"])
+                if current is None or item["sample_occurred_at"] > current["sample_occurred_at"]:
+                    fingerprint_samples[item["fingerprint"]] = item
             fingerprint_cache: dict[str, SlowQueryFingerprint] = {}
-            for fingerprint_keys in _chunks(list(fingerprint_samples), 500):
+            for fingerprint_keys in _chunks(list(sample_candidates), 500):
                 fingerprints = db.query(SlowQueryFingerprint).filter(
                     SlowQueryFingerprint.fingerprint.in_(fingerprint_keys)
                 ).all()
@@ -648,10 +656,12 @@ class SlowQuerySyncService:
                 db.add_all(new_fingerprints)
                 db.flush()
 
-            for item in pending:
-                fingerprint = fingerprint_cache[item["fingerprint"]]
-                fingerprint.first_seen_at = min(fingerprint.first_seen_at, item["occurred_at"])
-                fingerprint.last_seen_at = max(fingerprint.last_seen_at, item["occurred_at"])
+            # Existing events stay deduplicated. Their raw LTS payload can still
+            # backfill a missing sample after this feature is deployed.
+            for fingerprint_key, item in sample_candidates.items():
+                fingerprint = fingerprint_cache.get(fingerprint_key)
+                if not fingerprint:
+                    continue
                 if (
                     fingerprint.sample_occurred_at is None
                     or item["sample_occurred_at"] > fingerprint.sample_occurred_at
@@ -660,6 +670,11 @@ class SlowQuerySyncService:
                     fingerprint.sample_occurred_at = item["sample_occurred_at"]
                     fingerprint.sample_stream_name = item["sample_stream_name"]
                     fingerprint.sample_truncated = item["sample_truncated"]
+
+            for item in pending:
+                fingerprint = fingerprint_cache[item["fingerprint"]]
+                fingerprint.first_seen_at = min(fingerprint.first_seen_at, item["occurred_at"])
+                fingerprint.last_seen_at = max(fingerprint.last_seen_at, item["occurred_at"])
                 db.add(SlowQueryEvent(
                     fingerprint_id=fingerprint.id,
                     source_key=item["source_key"],

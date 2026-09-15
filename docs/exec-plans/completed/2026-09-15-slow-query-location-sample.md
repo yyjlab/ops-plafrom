@@ -7,7 +7,7 @@
 完成条件：
 
 - 每个 SQL 指纹只保存最近一条原始 SQL 样本，单条按 UTF-8 字节数最多 64 KB，超出时截断并在界面标识。
-- 样本随 LTS 慢 SQL 入库更新，重复同步不会覆盖或制造重复数据。
+- 样本随 LTS 慢 SQL 入库更新；重复同步不制造重复事件，但可为历史事件补齐缺失样本。
 - 原始样本与慢 SQL 明细一样只保留 30 天；过期后清空样本，不影响长期治理记录和治理成效。
 - 详情接口和前端弹窗向开发角色开放样本查看与快速复制。
 - 新旧数据库均有可审查的建表/增量 SQL，且不执行真实环境 SQL。
@@ -42,6 +42,6 @@
 
 ## 验证与复盘
 
-- `python -m unittest ops-backend/specs/slow_query_spec.py`：39 项通过，覆盖 64 KB 截断、样本来源、重复事件幂等、较新样本替换、过期样本清空和详情返回。
+- `python -m unittest ops-backend/specs/slow_query_spec.py`：覆盖 64 KB 截断、样本来源、重复事件幂等、历史事件样本回填、较新样本替换、过期样本清空和详情返回。
 - `python -m compileall -q ops-backend/app`、`npm run lint`、`npm run build:prod`、`git diff --check`：通过。前端构建仅保留既有的包体积警告和 Browserslist 数据较旧提示。
 - 已知边界：样本是最近一条 LTS 日志中的原始 SQL，无法保证对应某次特定业务请求；被截断的样本会明确提示，开发可按样本结构补齐或重新同步包含该事件的窗口。

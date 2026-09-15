@@ -403,6 +403,31 @@ class SlowQuerySyncTransactionSpec(unittest.TestCase):
             self.assertEqual(fingerprint.sample_occurred_at, datetime(2026, 9, 14, 10, 5))
             self.assertEqual(fingerprint.sample_stream_name, "long-query-pro")
 
+    def test_duplicate_event_backfills_missing_location_sample(self):
+        now = datetime(2026, 9, 14, 11, 20)
+        service = SlowQuerySyncService(gateway=SimpleNamespace())
+        event = parse_lts_log(self._logs(1)[0], "group/pro-id", "long-query-pro")
+
+        with patch("app.services.slow_query_service.SessionLocal", self.Session):
+            first_run_id = self._create_run(now)
+            self.assertEqual(service._persist_batch(first_run_id, [event]), (1, 0))
+            with self.Session() as db:
+                fingerprint = db.query(SlowQueryFingerprint).one()
+                fingerprint.sample_raw_sql = ""
+                fingerprint.sample_occurred_at = None
+                fingerprint.sample_stream_name = ""
+                fingerprint.sample_truncated = 0
+                db.commit()
+
+            retry_run_id = self._create_run(now)
+            self.assertEqual(service._persist_batch(retry_run_id, [event]), (0, 1))
+
+        with self.Session() as db:
+            fingerprint = db.query(SlowQueryFingerprint).one()
+            self.assertEqual(fingerprint.sample_raw_sql, event["sample_raw_sql"])
+            self.assertEqual(fingerprint.sample_occurred_at, event["sample_occurred_at"])
+            self.assertEqual(fingerprint.sample_stream_name, "long-query-pro")
+
     def test_same_log_from_two_streams_is_not_cross_stream_deduplicated(self):
         now = datetime(2026, 9, 14, 11, 20)
         run_id = self._create_run(now)
