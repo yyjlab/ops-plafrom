@@ -219,6 +219,17 @@
         </div>
         <h4>归一化 SQL</h4>
         <pre class="sql-code">{{ detail.normalized_sql || '-' }}</pre>
+        <div class="sample-heading">
+          <h4>定位样本</h4>
+          <el-button v-if="detail.sample_raw_sql" type="text" size="mini" icon="el-icon-document-copy" @click="copySampleSql">复制 SQL</el-button>
+        </div>
+        <p v-if="detail.sample_raw_sql" class="sample-description">
+          样本时间：{{ detail.sample_occurred_at || '-' }}
+          <span v-if="detail.sample_stream_name"> · 日志流：{{ detail.sample_stream_name }}</span>
+          <el-tag v-if="detail.sample_truncated" size="mini" type="warning">已截断（最多 64 KB）</el-tag>
+        </p>
+        <pre v-if="detail.sample_raw_sql" class="sql-code sample-sql-code">{{ detail.sample_raw_sql }}</pre>
+        <div v-else class="sample-empty">近 30 天暂无可用原始 SQL 样本</div>
         <div class="detail-grid">
           <section>
             <h4>性能画像</h4>
@@ -562,6 +573,28 @@ export default {
         this.governance = { status: this.detail.governance_status || 'pending', project_group: this.detail.project_group || '', owner: this.detail.owner || '', remark: this.detail.remark || '' }
       }).finally(() => { if (requestVersion === this.detailRequestVersion) this.detailLoading = false })
     },
+    copySampleSql() {
+      const sql = this.detail.sample_raw_sql
+      if (!sql) return
+      const copied = () => this.$message.success('SQL 已复制')
+      if (navigator.clipboard && window.isSecureContext) {
+        navigator.clipboard.writeText(sql).then(copied).catch(() => this.copySampleSqlFallback(sql, copied))
+        return
+      }
+      this.copySampleSqlFallback(sql, copied)
+    },
+    copySampleSqlFallback(sql, done) {
+      const textarea = document.createElement('textarea')
+      textarea.value = sql
+      textarea.setAttribute('readonly', '')
+      textarea.style.cssText = 'left:-9999px;position:fixed;top:0'
+      document.body.appendChild(textarea)
+      textarea.select()
+      const copied = document.execCommand('copy')
+      document.body.removeChild(textarea)
+      if (copied) done()
+      else this.$message.error('复制失败，请手动复制 SQL')
+    },
     saveGovernance() {
       this.saving = true
       updateSlowQueryGovernance(this.detail.id, this.governance).then(res => {
@@ -678,7 +711,14 @@ export default {
 .detail-overview span { color: #8492a6; font-size: 12px; margin-bottom: 5px; }
 .detail-overview strong { color: #33415c; font-size: 13px; }
 h4 { color: #33415c; font-size: 14px; margin: 18px 0 9px; }
+.sample-heading { align-items: center; display: flex; justify-content: space-between; margin-top: 18px; }
+.sample-heading h4 { margin: 0 0 9px; }
+.sample-heading .el-button { margin-bottom: 9px; }
+.sample-description { color: #8492a6; font-size: 12px; line-height: 1.6; margin: 0 0 8px; }
+.sample-description .el-tag { margin-left: 8px; vertical-align: 1px; }
+.sample-empty { background: #f7f9fc; border: 1px solid #e7ebf0; color: #8492a6; font-size: 13px; padding: 12px 14px; }
 .sql-code { background: #1f2d35; color: #d8e2ea; font-family: Consolas, Monaco, monospace; font-size: 13px; line-height: 1.65; margin: 0; max-height: min(160px, 18vh); overflow: auto; padding: 12px 14px; white-space: pre-wrap; word-break: break-word; }
+.sample-sql-code { max-height: min(220px, 26vh); }
 .detail-grid { display: grid; gap: 18px; grid-template-columns: 1fr 1fr; }
 .detail-grid section { min-width: 0; }
 .detail-grid dl { display: grid; font-size: 13px; gap: 9px 14px; grid-template-columns: 105px 1fr; margin: 0; }

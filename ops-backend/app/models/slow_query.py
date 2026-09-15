@@ -1,5 +1,5 @@
 from sqlalchemy import BigInteger, Column, DateTime, Float, Index, Integer, String, Text, UniqueConstraint
-from sqlalchemy.dialects.mysql import DOUBLE, TINYINT
+from sqlalchemy.dialects.mysql import DOUBLE, MEDIUMTEXT, TINYINT
 
 from app.db.session import Base
 from app.models.base import AuditColumns
@@ -17,6 +17,20 @@ class SlowQueryFingerprint(AuditColumns, Base):
     db_user = Column(String(128), nullable=False, default="", comment="数据库用户")
     operation_type = Column(String(20), nullable=False, default="", comment="SQL 操作类型")
     normalized_sql = Column(Text, nullable=False, comment="已移除字面量的 SQL 模板")
+    sample_raw_sql = Column(
+        Text().with_variant(MEDIUMTEXT(), "mysql"),
+        nullable=False,
+        default="",
+        comment="最近原始 SQL 定位样本，最长 64KB",
+    )
+    sample_occurred_at = Column(DateTime, nullable=True, comment="定位样本发生时间")
+    sample_stream_name = Column(String(128), nullable=False, default="", comment="定位样本 LTS 日志流")
+    sample_truncated = Column(
+        Integer().with_variant(TINYINT(), "mysql"),
+        nullable=False,
+        default=0,
+        comment="定位样本是否截断",
+    )
     governance_status = Column(String(20), nullable=False, default="pending", index=True, comment="pending/processing/resolved/ignored")
     owner = Column(String(100), nullable=False, default="", comment="治理负责人")
     project_group = Column(String(100), nullable=False, default="", index=True, comment="治理项目组")

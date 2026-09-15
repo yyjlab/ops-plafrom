@@ -68,7 +68,6 @@ class SlowQueryNormalizationSpec(unittest.TestCase):
             normalize_sql("SELECT * FROM orders WHERE id = 2 # request 456"),
         )
 
-
 class SlowQueryPermissionSpec(unittest.TestCase):
     def test_normal_user_can_govern_but_cannot_start_manual_sync(self):
         user = SimpleNamespace(roles=[SimpleNamespace(name="normal_user")])
@@ -144,6 +143,19 @@ class SlowQueryLogParsingSpec(unittest.TestCase):
         second = parse_lts_log(self._log(), "group/mall-stream")
 
         self.assertNotEqual(first["source_key"], second["source_key"])
+
+    def test_location_sample_keeps_original_sql_within_64_kb(self):
+        log = self._log()
+        payload = json.loads(log["content"])
+        payload["content"]["command_text"] = "SELECT '" + ("x" * (64 * 1024)) + "'"
+        log["content"] = json.dumps(payload)
+
+        event = parse_lts_log(log, "group/pro-id", "long-query-pro")
+
+        self.assertEqual(event["sample_stream_name"], "long-query-pro")
+        self.assertTrue(event["sample_truncated"])
+        self.assertLessEqual(len(event["sample_raw_sql"].encode("utf-8")), 64 * 1024)
+        self.assertNotEqual(event["sample_raw_sql"], event["normalized_sql"])
 
 
 class SlowQueryWindowSpec(unittest.TestCase):
@@ -227,6 +239,8 @@ class SlowQuerySyncTransactionSpec(unittest.TestCase):
                 instance_id VARCHAR(128) NOT NULL DEFAULT '', host VARCHAR(128) NOT NULL DEFAULT '',
                 database_name VARCHAR(128) NOT NULL DEFAULT '', db_user VARCHAR(128) NOT NULL DEFAULT '',
                 operation_type VARCHAR(20) NOT NULL DEFAULT '', normalized_sql TEXT NOT NULL,
+                sample_raw_sql TEXT NOT NULL DEFAULT '', sample_occurred_at DATETIME,
+                sample_stream_name VARCHAR(128) NOT NULL DEFAULT '', sample_truncated INTEGER NOT NULL DEFAULT 0,
                 governance_status VARCHAR(20) NOT NULL DEFAULT 'pending', owner VARCHAR(100) NOT NULL DEFAULT '',
                 project_group VARCHAR(100) NOT NULL DEFAULT '', remark VARCHAR(500) NOT NULL DEFAULT '', governance_updated_at DATETIME,
                 first_seen_at DATETIME NOT NULL, last_seen_at DATETIME NOT NULL,
@@ -361,6 +375,33 @@ class SlowQuerySyncTransactionSpec(unittest.TestCase):
             self.assertEqual(run.inserted_count, 1)
             self.assertEqual(run.duplicate_count, 1)
             self.assertEqual(db.query(SlowQueryEvent).count(), 1)
+
+    def test_newer_sample_replaces_older_sample_but_duplicate_does_not(self):
+        now = datetime(2026, 9, 14, 11, 20)
+        service = SlowQuerySyncService(gateway=SimpleNamespace())
+        first = parse_lts_log(self._logs(1)[0], "group/pro-id", "long-query-pro")
+        first["sample_raw_sql"] = "SELECT * FROM device WHERE id = 123"
+        first["occurred_at"] = datetime(2026, 9, 14, 10, 0)
+        first["sample_occurred_at"] = first["occurred_at"]
+        second = dict(first)
+        second["source_key"] = "newer-sample-source-key"
+        second["sample_raw_sql"] = "SELECT * FROM device WHERE id = 456"
+        second["sample_occurred_at"] = datetime(2026, 9, 14, 10, 5)
+        second["occurred_at"] = second["sample_occurred_at"]
+        duplicate = dict(second)
+        duplicate["sample_raw_sql"] = "SELECT * FROM device WHERE id = 999"
+
+        with patch("app.services.slow_query_service.SessionLocal", self.Session):
+            first_run_id = self._create_run(now)
+            self.assertEqual(service._persist_batch(first_run_id, [first]), (1, 0))
+            second_run_id = self._create_run(now)
+            self.assertEqual(service._persist_batch(second_run_id, [second, duplicate]), (1, 1))
+
+        with self.Session() as db:
+            fingerprint = db.query(SlowQueryFingerprint).one()
+            self.assertEqual(fingerprint.sample_raw_sql, "SELECT * FROM device WHERE id = 456")
+            self.assertEqual(fingerprint.sample_occurred_at, datetime(2026, 9, 14, 10, 5))
+            self.assertEqual(fingerprint.sample_stream_name, "long-query-pro")
 
     def test_same_log_from_two_streams_is_not_cross_stream_deduplicated(self):
         now = datetime(2026, 9, 14, 11, 20)
@@ -505,6 +546,9 @@ class SlowQuerySyncTransactionSpec(unittest.TestCase):
             fingerprint = SlowQueryFingerprint(
                 fingerprint="c" * 64, database_name="orders", normalized_sql="SELECT COUNT(?) FROM orders",
                 governance_status="resolved", owner="alice", governance_updated_at=resolved_at,
+                sample_raw_sql="SELECT COUNT(1) FROM orders WHERE id = 123",
+                sample_occurred_at=resolved_at + timedelta(days=1), sample_stream_name="long-query-pro",
+                sample_truncated=1,
                 first_seen_at=resolved_at - timedelta(days=1), last_seen_at=resolved_at + timedelta(days=1),
             )
             db.add(fingerprint)
@@ -526,7 +570,11 @@ class SlowQuerySyncTransactionSpec(unittest.TestCase):
             db.commit()
             self.assertEqual(deleted, 1)
             self.assertEqual(db.query(SlowQueryEvent).count(), 0)
-            self.assertEqual(db.query(SlowQueryFingerprint).count(), 1)
+            fingerprint = db.query(SlowQueryFingerprint).one()
+            self.assertEqual(fingerprint.sample_raw_sql, "")
+            self.assertIsNone(fingerprint.sample_occurred_at)
+            self.assertEqual(fingerprint.sample_stream_name, "")
+            self.assertEqual(fingerprint.sample_truncated, 0)
             self.assertEqual(db.query(SlowQueryGovernanceHistory).count(), 1)
 
     def test_effect_is_finalized_only_after_sync_covers_observation_window(self):
@@ -686,6 +734,8 @@ class SlowQuerySyncTransactionSpec(unittest.TestCase):
         with self.Session() as db:
             fingerprint = SlowQueryFingerprint(
                 fingerprint="9" * 64, database_name="orders", normalized_sql="SELECT * FROM orders",
+                sample_raw_sql="SELECT * FROM orders WHERE id = 123", sample_occurred_at=now,
+                sample_stream_name="long-query-pro",
                 first_seen_at=now - timedelta(hours=6), last_seen_at=now,
             )
             db.add(fingerprint)
@@ -706,6 +756,8 @@ class SlowQuerySyncTransactionSpec(unittest.TestCase):
 
         self.assertEqual(len(detail["events"]), 5)
         self.assertEqual(detail["events"][0]["query_time"], 1)
+        self.assertEqual(detail["sample_raw_sql"], "SELECT * FROM orders WHERE id = 123")
+        self.assertEqual(detail["sample_stream_name"], "long-query-pro")
 
     def test_list_can_filter_and_rank_by_active_days(self):
         now = datetime(2026, 9, 14, 12)

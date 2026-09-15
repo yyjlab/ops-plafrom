@@ -63,6 +63,7 @@ GET /health
 - 后端日志中的 `Slow-query DB batch committed` 表示一批事务已完成；可通过 `db_batch_size` 和逐批计数判断数据库写入压力，资源紧张时下调 `SLOW_QUERY_DB_BATCH_SIZE`，最低 100。
 - 30 天清理由成功同步事务执行；若长期无成功同步，事件可能暂时超过 30 天，需要先恢复同步再观察清理数量。
 - 原始慢 SQL 事件清理前，同步任务会固化已覆盖完整 7 天观察窗口的治理成效。`slow_query_governance_history` 和已有治理记录的指纹不参与 30 天清理；季度或年度统计应读取该历史表，不从已过期原始事件临时重算。
+- 每个 SQL 指纹只保留最近一条原始 SQL 定位样本，供开发在详情页复制；样本按 UTF-8 最多 64 KB，超过会提示截断。样本不写入治理历史或操作审计，且在成功同步的 30 天清理中置空，不影响治理成效、指纹或事件统计。
 - 项目组筛选的当前处理分布读取 `slow_query_fingerprint.project_group`，整改前后成效读取 `slow_query_governance_history.project_group`。部署项目组功能前先执行 `009_slow_query_project_group.sql`；历史空项目组保持“未分配项目组”，不要依据负责人批量猜测归属。
 
 ## 审计 IP

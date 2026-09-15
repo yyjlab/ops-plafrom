@@ -104,6 +104,16 @@ def _payload_from_content(content: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+_SAMPLE_SQL_MAX_BYTES = 64 * 1024
+
+
+def _truncate_sample_sql(sql: str) -> tuple[str, bool]:
+    encoded = sql.encode("utf-8")
+    if len(encoded) <= _SAMPLE_SQL_MAX_BYTES:
+        return sql, False
+    return encoded[:_SAMPLE_SQL_MAX_BYTES].decode("utf-8", errors="ignore"), True
+
+
 def _event_time(value: Any, line_num: str = "") -> datetime | None:
     if value not in (None, ""):
         try:
@@ -131,7 +141,11 @@ def _event_time(value: Any, line_num: str = "") -> datetime | None:
     return None
 
 
-def parse_lts_log(log: Any, source_stream_id: str = "") -> dict[str, Any] | None:
+def parse_lts_log(
+    log: Any,
+    source_stream_id: str = "",
+    source_stream_name: str = "",
+) -> dict[str, Any] | None:
     item = _as_dict(log)
     content = item.get("content")
     payload = _payload_from_content(content)
@@ -159,6 +173,7 @@ def parse_lts_log(log: Any, source_stream_id: str = "") -> dict[str, Any] | None
         f"{source_scope}\x1f{line_num}\x1f{content_hash}".encode("utf-8")
     ).hexdigest()
     operation_type = str(payload.get("operate_type") or normalized.split(" ", 1)[0]).upper()[:20]
+    sample_raw_sql, sample_truncated = _truncate_sample_sql(sql)
     return {
         "source_key": source_key,
         "source_line_num": line_num[:64],
@@ -169,6 +184,10 @@ def parse_lts_log(log: Any, source_stream_id: str = "") -> dict[str, Any] | None
         "db_user": str(payload.get("user") or "")[:128],
         "operation_type": operation_type,
         "normalized_sql": normalized,
+        "sample_raw_sql": sample_raw_sql,
+        "sample_occurred_at": occurred_at,
+        "sample_stream_name": source_stream_name[:128],
+        "sample_truncated": 1 if sample_truncated else 0,
         "occurred_at": occurred_at,
         "query_time": max(0, _number(payload.get("query_time"))),
         "lock_time": max(0, _number(payload.get("lock_time"))),
@@ -457,6 +476,15 @@ class SlowQuerySyncService:
     def _cleanup(self, db: Any, now: datetime) -> int:
         cutoff = now - timedelta(days=settings.slow_query_retention_days)
         deleted = db.query(SlowQueryEvent).filter(SlowQueryEvent.occurred_at < cutoff).delete(synchronize_session=False)
+        db.query(SlowQueryFingerprint).filter(
+            SlowQueryFingerprint.sample_occurred_at.isnot(None),
+            SlowQueryFingerprint.sample_occurred_at < cutoff,
+        ).update({
+            SlowQueryFingerprint.sample_raw_sql: "",
+            SlowQueryFingerprint.sample_occurred_at: None,
+            SlowQueryFingerprint.sample_stream_name: "",
+            SlowQueryFingerprint.sample_truncated: 0,
+        }, synchronize_session=False)
         db.query(SlowQuerySyncRun).filter(
             SlowQuerySyncRun.started_at < cutoff,
             SlowQuerySyncRun.status != "running",
@@ -607,6 +635,10 @@ class SlowQuerySyncService:
                     db_user=item["db_user"],
                     operation_type=item["operation_type"],
                     normalized_sql=item["normalized_sql"],
+                    sample_raw_sql=item["sample_raw_sql"],
+                    sample_occurred_at=item["sample_occurred_at"],
+                    sample_stream_name=item["sample_stream_name"],
+                    sample_truncated=item["sample_truncated"],
                     first_seen_at=item["occurred_at"],
                     last_seen_at=item["occurred_at"],
                 )
@@ -620,6 +652,14 @@ class SlowQuerySyncService:
                 fingerprint = fingerprint_cache[item["fingerprint"]]
                 fingerprint.first_seen_at = min(fingerprint.first_seen_at, item["occurred_at"])
                 fingerprint.last_seen_at = max(fingerprint.last_seen_at, item["occurred_at"])
+                if (
+                    fingerprint.sample_occurred_at is None
+                    or item["sample_occurred_at"] > fingerprint.sample_occurred_at
+                ):
+                    fingerprint.sample_raw_sql = item["sample_raw_sql"]
+                    fingerprint.sample_occurred_at = item["sample_occurred_at"]
+                    fingerprint.sample_stream_name = item["sample_stream_name"]
+                    fingerprint.sample_truncated = item["sample_truncated"]
                 db.add(SlowQueryEvent(
                     fingerprint_id=fingerprint.id,
                     source_key=item["source_key"],
@@ -711,8 +751,9 @@ class SlowQuerySyncService:
                 parsed: list[dict[str, Any]] = []
                 skipped = 0
                 source_stream_id = getattr(page, "source_stream_id", "")
+                source_stream_name = getattr(page, "stream_name", "")
                 for log in page:
-                    event = parse_lts_log(log, source_stream_id)
+                    event = parse_lts_log(log, source_stream_id, source_stream_name)
                     if event:
                         parsed.append(event)
                     else:
@@ -1159,6 +1200,10 @@ class SlowQueryReportService:
                 "db_user": item.db_user,
                 "operation_type": item.operation_type,
                 "normalized_sql": item.normalized_sql,
+                "sample_raw_sql": item.sample_raw_sql,
+                "sample_occurred_at": format_datetime(item.sample_occurred_at),
+                "sample_stream_name": item.sample_stream_name,
+                "sample_truncated": bool(item.sample_truncated),
                 "governance_status": item.governance_status,
                 "owner": item.owner,
                 "project_group": item.project_group,
