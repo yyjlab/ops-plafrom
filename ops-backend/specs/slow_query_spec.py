@@ -16,6 +16,7 @@ from app.models.slow_query import SlowQueryEvent, SlowQueryFingerprint, SlowQuer
 from app.core.deps import require_slow_query_access, require_system_admin
 from app.services.slow_query_service import (
     HuaweiLtsSlowQueryGateway,
+    LtsLogPage,
     SlowQueryReportService,
     SlowQuerySyncService,
     normalize_sql,
@@ -348,6 +349,28 @@ class SlowQuerySyncTransactionSpec(unittest.TestCase):
 
         self.assertEqual((inserted, duplicates), (2, 0))
         with self.Session() as db:
+            self.assertEqual(db.query(SlowQueryEvent).count(), 2)
+
+    def test_stream_scoped_pages_keep_identical_logs_from_each_stream(self):
+        now = datetime(2026, 9, 14, 11, 20)
+        run_id = self._create_run(now)
+        log = self._logs(1)[0]
+        gateway = SimpleNamespace(iter_log_pages=lambda *_: [
+            LtsLogPage([log], "long-query-pro", "group/pro-id"),
+            LtsLogPage([dict(log)], "long-query-mall-pro", "group/mall-id"),
+        ])
+        service = SlowQuerySyncService(gateway=gateway)
+
+        with patch("app.services.slow_query_service.SessionLocal", self.Session), patch(
+            "app.services.slow_query_service.beijing_now", return_value=now
+        ):
+            service._execute(run_id)
+
+        with self.Session() as db:
+            run = db.query(SlowQuerySyncRun).filter(SlowQuerySyncRun.id == run_id).one()
+            self.assertEqual(run.status, "success")
+            self.assertEqual(run.inserted_count, 2)
+            self.assertEqual(run.duplicate_count, 0)
             self.assertEqual(db.query(SlowQueryEvent).count(), 2)
 
     def test_retry_after_batch_failure_keeps_progress_and_deduplicates(self):

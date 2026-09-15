@@ -73,8 +73,8 @@ class Settings(BaseSettings):
     huawei_idle_sync_enabled: bool = True
     huawei_idle_threshold_percent: float = 30
 
-    # Huawei Cloud LTS slow-query collection. LTS reuses the ECS AK/SK and
-    # resolves group/stream IDs by name unless IDs are supplied explicitly.
+    # Huawei Cloud LTS slow-query collection. LTS reuses the ECS AK/SK,
+    # resolves log streams by name, and can use an explicit log-group ID.
     huawei_lts_slow_query_enabled: bool = False
     huawei_lts_project_id: str = ""
     huawei_lts_region: str = "cn-south-1"
