@@ -100,6 +100,7 @@ def list_slow_queries(
     keyword: str = Query("", max_length=200),
     active_days_min: int = Query(0, ge=0, le=30),
     rank_by: str = Query("total_time", pattern="^(total_time|count|max_time|rows|killed|active_days)$"),
+    sort_order: str = Query("desc", pattern="^(asc|desc)$"),
     _=Depends(require_slow_query_access),
 ):
     return ApiResponse.ok(data=SlowQueryReportService().list_fingerprints(
@@ -112,6 +113,7 @@ def list_slow_queries(
         keyword=keyword,
         active_days_min=active_days_min,
         rank_by=rank_by,
+        sort_order=sort_order,
     ))
 
 

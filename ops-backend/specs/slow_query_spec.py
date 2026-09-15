@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.models.slow_query import SlowQueryEvent, SlowQueryFingerprint, SlowQueryGovernanceHistory, SlowQuerySyncRun
 from app.core.deps import require_slow_query_access, require_system_admin
 from app.schemas.slow_query import SlowQueryGovernanceUpdate
+from app.services import slow_query_scheduler
 from app.services.slow_query_service import (
     HuaweiLtsSlowQueryGateway,
     LtsLogPage,
@@ -32,6 +33,20 @@ class SlowQuerySchemaSpec(unittest.TestCase):
         self.assertEqual(SlowQueryGovernanceUpdate(status="resolved").status, "resolved")
         with self.assertRaises(ValidationError):
             SlowQueryGovernanceUpdate(status="unknown")
+
+
+class SlowQuerySchedulerSpec(unittest.TestCase):
+    def test_scheduled_sync_runs_at_four_am_beijing_time(self):
+        with patch.object(slow_query_scheduler, "_scheduler") as scheduler, patch.object(
+            SlowQuerySyncService, "recover_interrupted_runs", return_value=0
+        ), patch("app.services.slow_query_scheduler.settings.huawei_lts_slow_query_enabled", True):
+            scheduler.running = False
+            slow_query_scheduler.start_scheduler()
+
+        trigger = scheduler.add_job.call_args.args[1]
+        self.assertIn("hour='4'", str(trigger))
+        self.assertIn("minute='0'", str(trigger))
+        self.assertEqual(str(trigger.timezone), "Asia/Shanghai")
 
 
 class SlowQueryNormalizationSpec(unittest.TestCase):
@@ -721,10 +736,16 @@ class SlowQuerySyncTransactionSpec(unittest.TestCase):
             result = SlowQueryReportService().list_fingerprints(
                 days=7, page=1, page_size=10, active_days_min=2, rank_by="active_days"
             )
+            ascending = SlowQueryReportService().list_fingerprints(
+                days=7, page=1, page_size=10, rank_by="total_time", sort_order="asc"
+            )
 
         self.assertEqual(result["total"], 1)
         self.assertEqual(result["items"][0]["normalized_sql"], "SELECT * FROM orders")
         self.assertEqual(result["items"][0]["active_days"], 3)
+        self.assertEqual([item["normalized_sql"] for item in ascending["items"]], [
+            "SELECT * FROM orders", "SELECT * FROM payments"
+        ])
 
     def test_only_failed_sync_run_can_be_retried_with_its_original_window(self):
         now = datetime(2026, 9, 14, 11, 20)

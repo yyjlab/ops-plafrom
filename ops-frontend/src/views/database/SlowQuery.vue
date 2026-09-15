@@ -93,17 +93,9 @@
             <span>同一实例、数据库下仅参数不同的 SQL 归为同一类</span>
             <el-tag v-if="query.active_days_min" class="recurring-filter" size="mini" type="danger" closable @close="clearRecurringFilter">多日出现：至少 {{ query.active_days_min }} 天</el-tag>
           </div>
-          <el-select v-model="query.rank_by" size="small" @change="search">
-            <el-option label="按累计耗时" value="total_time" />
-            <el-option label="按出现次数" value="count" />
-            <el-option label="按活跃天数" value="active_days" />
-            <el-option label="按单次最慢" value="max_time" />
-            <el-option label="按最大扫描行" value="rows" />
-            <el-option label="按 Kill 次数" value="killed" />
-          </el-select>
         </div>
 
-        <el-table v-loading="loading" :data="items" class="data-table desktop-table" empty-text="暂无慢 SQL 数据">
+        <el-table ref="rankingTable" v-loading="loading" :data="items" class="data-table desktop-table" empty-text="暂无慢 SQL 数据" :default-sort="{ prop: 'total_query_time', order: 'descending' }" @sort-change="changeRankingSort">
           <el-table-column type="index" label="#" width="55" :index="tableIndex" />
           <el-table-column label="SQL 模板" min-width="330">
             <template slot-scope="{ row }">
@@ -112,14 +104,14 @@
             </template>
           </el-table-column>
           <el-table-column prop="database_name" label="数据库" width="130" />
-          <el-table-column prop="event_count" label="次数" width="85" />
-          <el-table-column label="累计 / 平均耗时" width="145">
+          <el-table-column prop="event_count" label="次数" width="85" sortable="custom" />
+          <el-table-column prop="total_query_time" label="累计 / 平均耗时" width="145" sortable="custom">
             <template slot-scope="{ row }"><div>{{ formatDuration(row.total_query_time) }}</div><small>{{ formatSeconds(row.avg_query_time) }}/次</small></template>
           </el-table-column>
-          <el-table-column label="最大耗时" width="100"><template slot-scope="{ row }">{{ formatSeconds(row.max_query_time) }}</template></el-table-column>
-          <el-table-column label="最大扫描行" width="120"><template slot-scope="{ row }">{{ formatNumber(row.max_rows_examined) }}</template></el-table-column>
-          <el-table-column prop="active_days" label="活跃天" width="85" />
-          <el-table-column label="Kill" width="75"><template slot-scope="{ row }"><span :class="{ danger: row.killed_count }">{{ row.killed_count }}</span></template></el-table-column>
+          <el-table-column prop="max_query_time" label="最大耗时" width="100" sortable="custom"><template slot-scope="{ row }">{{ formatSeconds(row.max_query_time) }}</template></el-table-column>
+          <el-table-column prop="max_rows_examined" label="最大扫描行" width="120" sortable="custom"><template slot-scope="{ row }">{{ formatNumber(row.max_rows_examined) }}</template></el-table-column>
+          <el-table-column prop="active_days" label="活跃天" width="85" sortable="custom" />
+          <el-table-column prop="killed_count" label="Kill" width="75" sortable="custom"><template slot-scope="{ row }"><span :class="{ danger: row.killed_count }">{{ row.killed_count }}</span></template></el-table-column>
           <el-table-column label="治理" width="105"><template slot-scope="{ row }"><el-tag size="mini" :type="statusType(row.governance_status)">{{ statusLabel(row.governance_status) }}</el-tag></template></el-table-column>
           <el-table-column prop="last_seen_at" label="最近出现" width="165" />
         </el-table>
@@ -330,7 +322,7 @@ export default {
       governanceProjectGroup: '',
       governanceOwner: '',
       distributionDimension: 'group',
-      query: { days: 7, page: 1, limit: 10, instance_id: '', database_name: '', status: '', keyword: '', active_days_min: 0, rank_by: 'total_time' },
+      query: { days: 7, page: 1, limit: 10, instance_id: '', database_name: '', status: '', keyword: '', active_days_min: 0, rank_by: 'total_time', sort_order: 'desc' },
       overview: {}, trend: [], items: [], total: 0, filterOptions: { instances: [], databases: [], owners: [], project_groups: [] },
       governanceSummary: { summary: {}, groups: [], owners: [], effects: [], effects_total: 0 },
       governanceEffectsPage: 1, governanceEffectsLimit: 10,
@@ -441,7 +433,7 @@ export default {
       else this.loadAll()
     },
     resetFilters() {
-      this.query = { days: 7, page: 1, limit: 10, instance_id: '', database_name: '', status: '', keyword: '', active_days_min: 0, rank_by: 'total_time' }
+      this.query = { days: 7, page: 1, limit: 10, instance_id: '', database_name: '', status: '', keyword: '', active_days_min: 0, rank_by: 'total_time', sort_order: 'desc' }
       this.governanceProjectGroup = ''
       this.governanceOwner = ''
       this.governanceEffectsPage = 1
@@ -489,6 +481,26 @@ export default {
       this.query.page = 1
       this.query.active_days_min = 0
       this.loadAll()
+    },
+    changeRankingSort({ prop, order }) {
+      const rankBy = {
+        event_count: 'count',
+        total_query_time: 'total_time',
+        max_query_time: 'max_time',
+        max_rows_examined: 'rows',
+        active_days: 'active_days',
+        killed_count: 'killed'
+      }[prop]
+      if (!rankBy) return
+      this.query.page = 1
+      if (!order) {
+        this.query.rank_by = 'total_time'
+        this.query.sort_order = 'desc'
+      } else {
+        this.query.rank_by = rankBy
+        this.query.sort_order = order === 'ascending' ? 'asc' : 'desc'
+      }
+      this.loadList()
     },
     changeView() { if (this.activeView === 'issues') this.$nextTick(this.renderTrend) },
     openSyncDialog() {
@@ -644,7 +656,7 @@ export default {
 .section-heading { justify-content: space-between; margin-bottom: 12px; }
 .section-heading h3 { color: #253858; font-size: 16px; margin: 0 0 5px; }
 .section-heading span, .sql-meta { color: #8492a6; font-size: 12px; }
-.trend-chart { height: 260px; width: 100%; }
+.trend-chart { height: 200px; width: 100%; }
 .ranking-heading { margin-bottom: 14px; }
 .recurring-filter { margin-left: 8px; vertical-align: 1px; }
 .sql-link { background: none; border: 0; color: #2574c7; cursor: pointer; display: -webkit-box; font: inherit; line-height: 1.45; overflow: hidden; padding: 0; text-align: left; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }

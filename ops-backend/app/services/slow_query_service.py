@@ -1048,6 +1048,7 @@ class SlowQueryReportService:
         keyword: str = "",
         active_days_min: int = 0,
         rank_by: str = "total_time",
+        sort_order: str = "desc",
     ) -> dict[str, Any]:
         db = SessionLocal()
         try:
@@ -1091,7 +1092,11 @@ class SlowQueryReportService:
                 "active_days": stats.c.active_days,
                 "total_time": stats.c.total_query_time,
             }
-            rows = query.order_by(order_columns[rank_by].desc(), stats.c.last_seen_at.desc()).offset(
+            order_column = order_columns[rank_by]
+            rows = query.order_by(
+                order_column.asc() if sort_order == "asc" else order_column.desc(),
+                stats.c.last_seen_at.desc(),
+            ).offset(
                 (page - 1) * page_size
             ).limit(page_size).all()
             items = []

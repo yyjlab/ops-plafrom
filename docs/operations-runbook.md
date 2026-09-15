@@ -53,7 +53,7 @@ GET /health
 
 ## LTS 慢 SQL
 
-- 每日任务应在 `02:00 Asia/Shanghai` 创建 `scheduled` 同步记录，窗口为前一日 `00:00:00` 至当日 `00:00:00`。
+- 每日任务应在 `04:00 Asia/Shanghai` 创建 `scheduled` 同步记录，窗口为前一日 `00:00:00` 至当日 `00:00:00`。
 - 页面“最后同步”来自 `slow_query_sync_run.finished_at`；SQL“最近出现”来自 RDS 日志发生时间，两者不能混用。
 - `normal_user` 可查看慢 SQL、同步记录并维护治理状态，只有 `system_admin` 可点击或调用立即同步接口。排查权限时应同时验证前端路由和后端 GET/PATCH/POST 返回，不能只看按钮是否显示。
 - 重叠同步按 `slow_query_event.source_key` 唯一键去重；同步记录中的“重复”表示已存在或同批重复日志，不能计入新增事件。当前调度器与同步锁均为进程内实现，生产后端保持单实例。

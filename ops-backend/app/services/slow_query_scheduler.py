@@ -28,7 +28,7 @@ def start_scheduler() -> None:
         return
     _scheduler.add_job(
         _sync_previous_day,
-        CronTrigger(hour=2, minute=0, timezone="Asia/Shanghai"),
+        CronTrigger(hour=4, minute=0, timezone="Asia/Shanghai"),
         id="huawei_lts_slow_query_sync",
         replace_existing=True,
         coalesce=True,
@@ -37,7 +37,7 @@ def start_scheduler() -> None:
     )
     if not _scheduler.running:
         _scheduler.start()
-    logger.info("Huawei LTS slow-query synchronization scheduled daily at 02:00 Asia/Shanghai")
+    logger.info("Huawei LTS slow-query synchronization scheduled daily at 04:00 Asia/Shanghai")
 
 
 def stop_scheduler() -> None:

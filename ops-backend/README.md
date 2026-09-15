@@ -25,6 +25,6 @@ python3 manage.py
 
 闲置主机发现使用 CES 查询有效运行中 ECS 最近 30 个完整日的 CPU 与内存日均值，每台主机仅覆盖更新一条当前聚合结果，不保存指标快照。指标表仅保存 CPU/内存平均值、有效样本数、数据完整状态和最后采集时间。调度器每天 `02:00` 固定采集；管理员也可在页面手工额外同步，手工同步不会影响次日定时采集。默认按内存平均利用率不高于 `HUAWEI_IDLE_THRESHOLD_PERCENT`（默认 30）筛选，可切换 CPU。确认闲置后，该主机在 CPU 和内存入口均隐藏 30 天。
 
-慢 SQL 治理复用 `HUAWEI_ECS_AK/SK` 只读查询 LTS 日志组 `recovery-cce-pro-log`、日志流 `long-query-pro`。设置 `HUAWEI_LTS_SLOW_QUERY_ENABLED=true` 后，每天 `02:00` 拉取前一个北京时间自然日；管理员可手动补拉最近 3 小时。`normal_user` 与 `system_admin` 均可查询并维护治理记录，手动同步仍仅限 `system_admin`。平台只保存已移除字面量的 SQL 模板和性能指标，原始事件及同步记录最多保留 30 天；治理操作、被治理的 SQL 指纹和已固化成效长期保留。入库由 `SLOW_QUERY_DB_BATCH_SIZE` 控制，默认每 500 条提交一次。
+慢 SQL 治理复用 `HUAWEI_ECS_AK/SK` 只读查询 LTS 日志组 `recovery-cce-pro-log`、日志流 `long-query-pro,long-query-mall-pro`。设置 `HUAWEI_LTS_SLOW_QUERY_ENABLED=true` 后，每天 `04:00` 拉取前一个北京时间自然日；管理员可手动补拉最近 3 小时、昨天完整日志或最近 7 天内最长 24 小时的自定义窗口。`normal_user` 与 `system_admin` 均可查询并维护治理记录，手动同步仍仅限 `system_admin`。平台只保存已移除字面量的 SQL 模板和性能指标，原始事件及同步记录最多保留 30 天；治理操作、被治理的 SQL 指纹和已固化成效长期保留。入库由 `SLOW_QUERY_DB_BATCH_SIZE` 控制，默认每 500 条提交一次。
 
 任务计划支持内联 `Shell` 与 `Python` 脚本。脚本会以 UTF-8 临时文件执行，执行命令必须包含 `${script_path}`：Shell 默认 `bash ${script_path}`，Python 默认 `python ${script_path}`。每次执行日志会保存脚本内容的 SHA-256 摘要。
