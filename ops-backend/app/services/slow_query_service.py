@@ -24,6 +24,7 @@ from app.models.slow_query import SlowQueryEvent, SlowQueryFingerprint, SlowQuer
 logger = logging.getLogger(__name__)
 _sync_lock = threading.Lock()
 _T = TypeVar("_T")
+_CUSTOM_SYNC_LOOKBACK_DAYS = 7
 
 
 def _as_dict(value: Any) -> dict[str, Any]:
@@ -367,14 +368,60 @@ class SlowQuerySyncService:
             db.close()
 
     def start_manual(self, user_id: int, username: str) -> int:
+        now = beijing_now()
+        minutes = settings.slow_query_manual_sync_minutes
+        return self._start_window("manual", now - timedelta(minutes=minutes), now, user_id, username)
+
+    def start_previous_day_manual(self, user_id: int, username: str) -> int:
+        window_start, window_end = previous_beijing_day()
+        return self._start_window("manual", window_start, window_end, user_id, username)
+
+    def start_custom_manual(
+        self, window_start: datetime, window_end: datetime, user_id: int, username: str
+    ) -> int:
+        now = beijing_now()
+        window_start = self._beijing_naive(window_start)
+        window_end = self._beijing_naive(window_end)
+        if window_start >= window_end:
+            raise ValueError("同步开始时间必须早于结束时间")
+        if window_end > now:
+            raise ValueError("同步结束时间不能晚于当前时间")
+        if window_end - window_start > timedelta(days=1):
+            raise ValueError("自定义同步时间范围不能超过 24 小时")
+        if window_start < now - timedelta(days=_CUSTOM_SYNC_LOOKBACK_DAYS):
+            raise ValueError(f"自定义同步时间不能早于最近 {_CUSTOM_SYNC_LOOKBACK_DAYS} 天")
+        return self._start_window("manual", window_start, window_end, user_id, username)
+
+    def retry_failed_run(self, retry_run_id: int, user_id: int, username: str) -> int:
+        db = SessionLocal()
+        try:
+            run = db.query(SlowQuerySyncRun).filter(SlowQuerySyncRun.id == retry_run_id).first()
+            if not run:
+                raise ValueError("待补拉的同步记录不存在")
+            if run.status != "failed":
+                raise ValueError("仅失败的同步记录可以补拉")
+            window_start, window_end = run.window_start, run.window_end
+        finally:
+            db.close()
+        if window_start < beijing_now() - timedelta(days=settings.slow_query_retention_days):
+            raise ValueError(f"失败同步窗口已超过最近 {settings.slow_query_retention_days} 天，无法补拉")
+        return self._start_window("retry", window_start, window_end, user_id, username)
+
+    @staticmethod
+    def _beijing_naive(value: datetime) -> datetime:
+        if value.tzinfo:
+            return value.astimezone(BEIJING_TZ).replace(tzinfo=None)
+        return value
+
+    def _start_window(
+        self, trigger_type: str, window_start: datetime, window_end: datetime, user_id: int, username: str
+    ) -> int:
         self.validate_settings()
         if not _sync_lock.acquire(blocking=False):
             raise RuntimeError("慢 SQL 同步正在执行，请稍后再试")
-        now = beijing_now()
-        minutes = settings.slow_query_manual_sync_minutes
         run_id = 0
         try:
-            run_id = self._create_run("manual", now - timedelta(minutes=minutes), now, user_id, username)
+            run_id = self._create_run(trigger_type, window_start, window_end, user_id, username)
             thread = threading.Thread(
                 target=self._execute,
                 args=(run_id,),

@@ -8,4 +8,4 @@ export const getSlowQueries = params => request({ url: '/api/v1/database/slow-qu
 export const getSlowQueryDetail = (id, params) => request({ url: `/api/v1/database/slow-queries/${id}`, method: 'get', params })
 export const updateSlowQueryGovernance = (id, data) => request({ url: `/api/v1/database/slow-queries/${id}/governance`, method: 'patch', data })
 export const getSlowQuerySyncRuns = params => request({ url: '/api/v1/database/slow-queries/sync-runs', method: 'get', params })
-export const startSlowQuerySync = () => request({ url: '/api/v1/database/slow-queries/sync-runs', method: 'post' })
+export const startSlowQuerySync = data => request({ url: '/api/v1/database/slow-queries/sync-runs', method: 'post', data })

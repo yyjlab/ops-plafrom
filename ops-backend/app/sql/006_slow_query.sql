@@ -53,7 +53,7 @@ CREATE TABLE IF NOT EXISTS `slow_query_event` (
 
 CREATE TABLE IF NOT EXISTS `slow_query_sync_run` (
   `id` BIGINT NOT NULL AUTO_INCREMENT,
-  `trigger_type` VARCHAR(20) NOT NULL COMMENT 'scheduled/manual',
+  `trigger_type` VARCHAR(20) NOT NULL COMMENT 'scheduled/manual/retry',
   `status` VARCHAR(20) NOT NULL DEFAULT 'running' COMMENT 'running/success/failed',
   `window_start` DATETIME NOT NULL COMMENT '北京时间同步窗口开始',
   `window_end` DATETIME NOT NULL COMMENT '北京时间同步窗口结束',

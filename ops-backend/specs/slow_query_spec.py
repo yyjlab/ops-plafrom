@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from fastapi import HTTPException
+from pydantic import ValidationError
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -14,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.models.slow_query import SlowQueryEvent, SlowQueryFingerprint, SlowQueryGovernanceHistory, SlowQuerySyncRun
 from app.core.deps import require_slow_query_access, require_system_admin
+from app.schemas.slow_query import SlowQueryGovernanceUpdate
 from app.services.slow_query_service import (
     HuaweiLtsSlowQueryGateway,
     LtsLogPage,
@@ -23,6 +25,13 @@ from app.services.slow_query_service import (
     parse_lts_log,
     previous_beijing_day,
 )
+
+
+class SlowQuerySchemaSpec(unittest.TestCase):
+    def test_governance_status_accepts_only_supported_values(self):
+        self.assertEqual(SlowQueryGovernanceUpdate(status="resolved").status, "resolved")
+        with self.assertRaises(ValidationError):
+            SlowQueryGovernanceUpdate(status="unknown")
 
 
 class SlowQueryNormalizationSpec(unittest.TestCase):
@@ -250,13 +259,15 @@ class SlowQuerySyncTransactionSpec(unittest.TestCase):
     def tearDown(self):
         self.engine.dispose()
 
-    def _create_run(self, now):
+    def _create_run(self, now, window_start=None, window_end=None):
+        window_start = window_start or datetime(2026, 8, 26, 10, 0)
+        window_end = window_end or window_start + timedelta(minutes=30)
         with self.Session() as db:
             run = SlowQuerySyncRun(
                 trigger_type="manual",
                 status="running",
-                window_start=datetime(2026, 8, 26, 10, 0),
-                window_end=datetime(2026, 8, 26, 10, 30),
+                window_start=window_start,
+                window_end=window_end,
                 started_at=now,
                 created_by_name="tester",
             )
@@ -715,8 +726,83 @@ class SlowQuerySyncTransactionSpec(unittest.TestCase):
         self.assertEqual(result["items"][0]["normalized_sql"], "SELECT * FROM orders")
         self.assertEqual(result["items"][0]["active_days"], 3)
 
+    def test_only_failed_sync_run_can_be_retried_with_its_original_window(self):
+        now = datetime(2026, 9, 14, 11, 20)
+        run_id = self._create_run(now)
+        with self.Session() as db:
+            run = db.query(SlowQuerySyncRun).filter(SlowQuerySyncRun.id == run_id).one()
+            run.status = "failed"
+            db.commit()
+
+        service = SlowQuerySyncService(gateway=SimpleNamespace(validate_settings=lambda: None))
+        with patch("app.services.slow_query_service.SessionLocal", self.Session), patch.object(
+            service, "_start_window", return_value=2
+        ) as start_window:
+            self.assertEqual(service.retry_failed_run(run_id, 7, "admin"), 2)
+
+        start_window.assert_called_once_with(
+            "retry", datetime(2026, 8, 26, 10), datetime(2026, 8, 26, 10, 30), 7, "admin"
+        )
+        with self.Session() as db:
+            run = db.query(SlowQuerySyncRun).filter(SlowQuerySyncRun.id == run_id).one()
+            run.status = "success"
+            db.commit()
+        with patch("app.services.slow_query_service.SessionLocal", self.Session):
+            with self.assertRaisesRegex(ValueError, "仅失败"):
+                service.retry_failed_run(run_id, 7, "admin")
+
+    def test_retry_rejects_a_window_outside_event_retention(self):
+        run_id = self._create_run(
+            datetime(2026, 8, 1, 10),
+            window_start=datetime(2026, 8, 1, 10),
+            window_end=datetime(2026, 8, 1, 10, 30),
+        )
+        with self.Session() as db:
+            run = db.query(SlowQuerySyncRun).filter(SlowQuerySyncRun.id == run_id).one()
+            run.status = "failed"
+            db.commit()
+
+        service = SlowQuerySyncService(gateway=SimpleNamespace(validate_settings=lambda: None))
+        with patch("app.services.slow_query_service.SessionLocal", self.Session), patch(
+            "app.services.slow_query_service.beijing_now", return_value=datetime(2026, 9, 15, 10)
+        ):
+            with self.assertRaisesRegex(ValueError, "超过最近 30 天"):
+                service.retry_failed_run(run_id, 7, "admin")
+
 
 class SlowQueryLockSpec(unittest.TestCase):
+    def test_custom_sync_window_is_bounded_and_uses_beijing_time(self):
+        now = datetime(2026, 9, 15, 10)
+        service = SlowQuerySyncService(gateway=SimpleNamespace(validate_settings=lambda: None))
+        with patch("app.services.slow_query_service.beijing_now", return_value=now), patch.object(
+            service, "_start_window", return_value=1
+        ) as start_window:
+            self.assertEqual(service.start_custom_manual(
+                now - timedelta(hours=6), now, 7, "admin"
+            ), 1)
+            with self.assertRaisesRegex(ValueError, "24 小时"):
+                service.start_custom_manual(now - timedelta(hours=25), now, 7, "admin")
+            with self.assertRaisesRegex(ValueError, "最近 7 天"):
+                service.start_custom_manual(
+                    now - timedelta(days=7, minutes=1), now - timedelta(days=7, minutes=1) + timedelta(hours=1), 7, "admin"
+                )
+            with self.assertRaisesRegex(ValueError, "不能晚于当前时间"):
+                service.start_custom_manual(now - timedelta(hours=1), now + timedelta(seconds=1), 7, "admin")
+
+        start_window.assert_called_once_with("manual", now - timedelta(hours=6), now, 7, "admin")
+
+    def test_previous_day_manual_sync_uses_full_beijing_day(self):
+        now = datetime(2026, 9, 15, 10)
+        service = SlowQuerySyncService(gateway=SimpleNamespace(validate_settings=lambda: None))
+        with patch("app.services.slow_query_service.beijing_now", return_value=now), patch.object(
+            service, "_start_window", return_value=1
+        ) as start_window:
+            service.start_previous_day_manual(7, "admin")
+
+        start_window.assert_called_once_with(
+            "manual", datetime(2026, 9, 14), datetime(2026, 9, 15), 7, "admin"
+        )
+
     def test_manual_sync_is_rejected_before_creating_run_when_lock_is_held(self):
         lock = MagicMock()
         lock.acquire.return_value = False

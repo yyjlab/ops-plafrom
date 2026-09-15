@@ -76,7 +76,7 @@ class SlowQuerySyncRun(AuditColumns, Base):
     __table_args__ = (Index("idx_slow_query_sync_status_started", "status", "started_at"),)
 
     id = Column(BigInteger, primary_key=True, autoincrement=True)
-    trigger_type = Column(String(20), nullable=False, comment="scheduled/manual")
+    trigger_type = Column(String(20), nullable=False, comment="scheduled/manual/retry")
     status = Column(String(20), nullable=False, default="running", comment="running/success/failed")
     window_start = Column(DateTime, nullable=False, comment="北京时间同步窗口开始")
     window_end = Column(DateTime, nullable=False, comment="北京时间同步窗口结束")

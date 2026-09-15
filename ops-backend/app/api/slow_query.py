@@ -3,7 +3,7 @@ from fastapi import APIRouter, Depends, Query
 from app.core.config import settings
 from app.core.deps import require_slow_query_access, require_system_admin
 from app.schemas.common import ApiResponse
-from app.schemas.slow_query import SlowQueryGovernanceUpdate
+from app.schemas.slow_query import SlowQueryGovernanceUpdate, SlowQueryManualSyncRequest
 from app.services.slow_query_service import SlowQueryReportService, SlowQuerySyncService
 
 router = APIRouter(prefix="/api/v1/database/slow-queries", tags=["数据库 - 慢 SQL"])
@@ -56,12 +56,34 @@ def sync_runs(
 
 
 @router.post("/sync-runs")
-def start_sync(current_user=Depends(require_system_admin)):
+def start_sync(
+    data: SlowQueryManualSyncRequest | None = None,
+    current_user=Depends(require_system_admin),
+):
     try:
-        run_id = SlowQuerySyncService().start_manual(current_user.id, current_user.username)
+        data = data or SlowQueryManualSyncRequest()
+        service = SlowQuerySyncService()
+        if data.mode == "previous_day":
+            run_id = service.start_previous_day_manual(current_user.id, current_user.username)
+            message = "已开始同步昨天完整慢 SQL 日志"
+        elif data.mode == "custom":
+            if not data.window_start or not data.window_end:
+                raise ValueError("请填写自定义同步开始和结束时间")
+            run_id = service.start_custom_manual(
+                data.window_start, data.window_end, current_user.id, current_user.username
+            )
+            message = "已开始同步自定义时间范围的慢 SQL 日志"
+        elif data.mode == "retry":
+            if not data.retry_run_id:
+                raise ValueError("请选择需要补拉的失败同步记录")
+            run_id = service.retry_failed_run(data.retry_run_id, current_user.id, current_user.username)
+            message = "已开始补拉失败同步记录的原始时间窗口"
+        else:
+            run_id = service.start_manual(current_user.id, current_user.username)
+            message = f"已开始同步最近 {settings.slow_query_manual_sync_minutes} 分钟慢 SQL"
         return ApiResponse.ok(
             data={"run_id": run_id},
-            msg=f"已开始同步最近 {settings.slow_query_manual_sync_minutes} 分钟慢 SQL",
+            msg=message,
         )
     except (ValueError, RuntimeError) as exc:
         return ApiResponse.error(str(exc))

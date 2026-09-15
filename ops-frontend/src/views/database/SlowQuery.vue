@@ -15,8 +15,8 @@
           v-if="isAdmin"
           icon="el-icon-refresh"
           :loading="syncing"
-          :disabled="syncing || syncConfirming"
-          @click="confirmSync"
+          :disabled="syncing"
+          @click="openSyncDialog"
         >立即同步</el-button>
       </div>
     </div>
@@ -240,7 +240,7 @@
           </section>
           <section>
             <h4>治理记录</h4>
-            <el-form label-position="top" size="small">
+            <el-form class="governance-form" label-position="top" size="small">
               <el-form-item label="状态"><el-select v-model="governance.status"><el-option label="待认领" value="pending" /><el-option label="治理中" value="processing" /><el-option label="已解决" value="resolved" /><el-option label="已忽略" value="ignored" /></el-select></el-form-item>
               <el-form-item label="项目组">
                 <el-select v-model="governance.project_group" clearable filterable allow-create default-first-option placeholder="选择或输入项目组">
@@ -248,7 +248,7 @@
                 </el-select>
               </el-form-item>
               <el-form-item label="负责人"><el-input v-model.trim="governance.owner" maxlength="100" /></el-form-item>
-              <el-form-item label="备注"><el-input v-model.trim="governance.remark" type="textarea" :rows="3" maxlength="500" show-word-limit /></el-form-item>
+              <el-form-item label="备注"><el-input v-model.trim="governance.remark" type="textarea" :rows="2" maxlength="500" show-word-limit /></el-form-item>
               <el-button type="primary" icon="el-icon-check" :loading="saving" @click="saveGovernance">保存治理记录</el-button>
             </el-form>
           </section>
@@ -264,10 +264,38 @@
       </div>
     </el-dialog>
 
+    <el-dialog title="同步慢 SQL" :visible.sync="syncDialogVisible" width="520px" append-to-body>
+      <el-form label-position="top" size="small">
+        <el-form-item label="同步范围">
+          <el-radio-group v-model="syncForm.mode">
+            <el-radio label="recent">最近 {{ overview.manual_sync_minutes || 180 }} 分钟</el-radio>
+            <el-radio label="previous_day">昨天完整日志</el-radio>
+            <el-radio label="custom">自定义时间</el-radio>
+          </el-radio-group>
+        </el-form-item>
+        <el-form-item v-if="syncForm.mode === 'custom'" label="时间范围">
+          <el-date-picker
+            v-model="syncForm.window"
+            type="datetimerange"
+            value-format="yyyy-MM-dd HH:mm:ss"
+            range-separator="至"
+            start-placeholder="开始时间"
+            end-placeholder="结束时间"
+            style="width: 100%"
+          />
+        </el-form-item>
+        <p class="sync-window-tip">{{ syncWindowTip }}</p>
+      </el-form>
+      <span slot="footer">
+        <el-button @click="syncDialogVisible = false">取消</el-button>
+        <el-button type="primary" :loading="syncing" @click="submitSync">开始同步</el-button>
+      </span>
+    </el-dialog>
+
     <el-dialog title="同步记录" :visible.sync="syncRunsVisible" width="900px" custom-class="slow-query-dialog" append-to-body>
       <el-table v-loading="syncRunsLoading" :data="syncRuns" size="small" empty-text="暂无同步记录">
         <el-table-column prop="started_at" label="开始时间" min-width="155" />
-        <el-table-column label="方式" width="85"><template slot-scope="{ row }">{{ row.trigger_type === 'manual' ? '手动' : '定时' }}</template></el-table-column>
+        <el-table-column label="方式" width="85"><template slot-scope="{ row }">{{ row.trigger_type === 'scheduled' ? '定时' : row.trigger_type === 'retry' ? '补拉' : '手动' }}</template></el-table-column>
         <el-table-column label="状态" width="85"><template slot-scope="{ row }"><el-tag size="mini" :type="syncType(row.status)">{{ syncLabel(row.status) }}</el-tag></template></el-table-column>
         <el-table-column label="同步窗口" min-width="260"><template slot-scope="{ row }">{{ row.window_start }} 至 {{ row.window_end }}</template></el-table-column>
         <el-table-column prop="fetched_count" label="获取" width="70" />
@@ -275,6 +303,9 @@
         <el-table-column prop="duplicate_count" label="重复" width="70" />
         <el-table-column prop="skipped_count" label="跳过" width="70" />
         <el-table-column prop="error_message" label="错误" min-width="180" show-overflow-tooltip />
+        <el-table-column v-if="isAdmin" label="操作" width="110">
+          <template slot-scope="{ row }"><el-button v-if="row.status === 'failed'" type="text" size="mini" icon="el-icon-refresh" :loading="syncing" @click="retrySyncRun(row)">补拉此窗口</el-button></template>
+        </el-table-column>
       </el-table>
     </el-dialog>
   </div>
@@ -293,7 +324,7 @@ export default {
   components: { Pagination },
   data() {
     return {
-      loading: false, syncing: false, syncConfirming: false, saving: false, detailLoading: false, syncRunsLoading: false,
+      loading: false, syncing: false, saving: false, detailLoading: false, syncRunsLoading: false,
       activeView: 'issues',
       governancePeriod: 'quarter',
       governanceProjectGroup: '',
@@ -306,7 +337,8 @@ export default {
       requestVersion: 0, overviewRequestVersion: 0, detailRequestVersion: 0,
       trendMetric: 'event_count', chart: null, pollTimer: null, pageDestroyed: false,
       detailVisible: false, detail: {}, governance: { status: 'pending', project_group: '', owner: '', remark: '' },
-      syncRunsVisible: false, syncRuns: []
+      syncRunsVisible: false, syncRuns: [],
+      syncDialogVisible: false, syncForm: { mode: 'recent', window: [] }
     }
   },
   computed: {
@@ -346,6 +378,11 @@ export default {
       if (!run) return this.overview.scheduled_sync_enabled ? '尚无同步记录' : '定时同步未启用'
       if (run.status === 'running') return `正在同步：${run.started_at}`
       return `最后同步：${run.finished_at || run.started_at} · ${this.syncLabel(run.status)} · 新增 ${run.inserted_count || 0}`
+    },
+    syncWindowTip() {
+      if (this.syncForm.mode === 'previous_day') return '按北京时间补拉昨天 00:00:00 至今天 00:00:00 的完整日志。'
+      if (this.syncForm.mode === 'custom') return '仅允许最近 7 天内、最长 24 小时且结束时间不晚于当前时间的范围。'
+      return `默认补拉最近 ${this.overview.manual_sync_minutes || 180} 分钟，重复日志会自动去重。`
     },
     detailTitle() { return this.detail.fingerprint ? `SQL ${this.detail.fingerprint.slice(0, 12)}` : '慢 SQL 详情' }
   },
@@ -454,19 +491,30 @@ export default {
       this.loadAll()
     },
     changeView() { if (this.activeView === 'issues') this.$nextTick(this.renderTrend) },
-    confirmSync() {
-      if (!this.isAdmin || this.syncing || this.syncConfirming) return
-      this.syncConfirming = true
-      const minutes = this.overview.manual_sync_minutes || 180
-      this.$confirm(`从华为云 LTS 补拉最近 ${minutes} 分钟慢查询？重复日志会自动去重。`, '立即同步', { type: 'warning' }).then(() => {
-        this.syncing = true
-        return startSlowQuerySync()
-      }).then(res => {
+    openSyncDialog() {
+      if (!this.isAdmin || this.syncing) return
+      this.syncForm = { mode: 'recent', window: [] }
+      this.syncDialogVisible = true
+    },
+    submitSync() {
+      if (!this.isAdmin || this.syncing) return
+      const payload = { mode: this.syncForm.mode }
+      if (payload.mode === 'custom') {
+        if (!this.syncForm.window || this.syncForm.window.length !== 2) {
+          this.$message.warning('请选择同步时间范围')
+          return
+        }
+        payload.window_start = this.syncForm.window[0]
+        payload.window_end = this.syncForm.window[1]
+      }
+      this.syncing = true
+      startSlowQuerySync(payload).then(res => {
         this.$message.success(res.msg)
+        this.syncDialogVisible = false
         this.refreshOverview()
-      }).catch(() => {}).finally(() => {
+      }).catch(() => {
+      }).finally(() => {
         this.syncing = false
-        this.syncConfirming = false
       })
     },
     refreshOverview() {
@@ -517,6 +565,17 @@ export default {
       this.syncRunsVisible = true
       this.syncRunsLoading = true
       getSlowQuerySyncRuns({ page: 1, page_size: 20 }).then(res => { this.syncRuns = res.data.items || [] }).finally(() => { this.syncRunsLoading = false })
+    },
+    retrySyncRun(row) {
+      if (!this.isAdmin || this.syncing) return
+      this.$confirm(`补拉 ${row.window_start} 至 ${row.window_end} 的失败窗口？重复日志会自动去重。`, '补拉失败窗口', { type: 'warning' }).then(() => {
+        this.syncing = true
+        return startSlowQuerySync({ mode: 'retry', retry_run_id: row.id })
+      }).then(res => {
+        this.$message.success(res.msg)
+        this.openSyncRuns()
+        this.refreshOverview()
+      }).catch(() => {}).finally(() => { this.syncing = false })
     },
     renderTrend() {
       if (!this.$refs.trendChart) return
@@ -607,13 +666,17 @@ export default {
 .detail-overview span { color: #8492a6; font-size: 12px; margin-bottom: 5px; }
 .detail-overview strong { color: #33415c; font-size: 13px; }
 h4 { color: #33415c; font-size: 14px; margin: 18px 0 9px; }
-.sql-code { background: #1f2d35; color: #d8e2ea; font-family: Consolas, Monaco, monospace; font-size: 13px; line-height: 1.65; margin: 0; max-height: 210px; overflow: auto; padding: 14px; white-space: pre-wrap; word-break: break-word; }
-.detail-grid { display: grid; gap: 28px; grid-template-columns: 1fr 1fr; }
+.sql-code { background: #1f2d35; color: #d8e2ea; font-family: Consolas, Monaco, monospace; font-size: 13px; line-height: 1.65; margin: 0; max-height: min(160px, 18vh); overflow: auto; padding: 12px 14px; white-space: pre-wrap; word-break: break-word; }
+.detail-grid { display: grid; gap: 18px; grid-template-columns: 1fr 1fr; }
 .detail-grid section { min-width: 0; }
 .detail-grid dl { display: grid; font-size: 13px; gap: 9px 14px; grid-template-columns: 105px 1fr; margin: 0; }
 .detail-grid dt { color: #8492a6; }
 .detail-grid dd { color: #33415c; margin: 0; }
 .detail-grid .el-select { width: 100%; }
+.governance-form { display: grid; gap: 0 12px; grid-template-columns: 1fr 1fr; }
+.governance-form .el-form-item { margin-bottom: 10px; }
+.governance-form .el-form-item:nth-child(3), .governance-form .el-form-item:nth-child(4), .governance-form .el-button { grid-column: 1 / -1; }
+.governance-form .el-form-item__label { line-height: 24px; padding: 0; }
 .empty-mobile { color: #909399; padding: 28px; text-align: center; }
 
 @media (max-width: 1280px) {
@@ -661,11 +724,14 @@ h4 { color: #33415c; font-size: 14px; margin: 18px 0 9px; }
   .detail-overview > div { border-bottom: 1px solid #e7ebf0; border-right: 0; }
   .detail-overview > div:last-child { border-bottom: 0; }
   .sample-table { overflow-x: auto; }
+  .governance-form { grid-template-columns: 1fr; }
+  .governance-form .el-form-item, .governance-form .el-button { grid-column: auto; }
 }
 </style>
 
 <style>
-.slow-query-dialog { max-width: 920px; width: calc(100% - 32px) !important; }
+.slow-query-dialog { margin: 4vh auto 0 !important; max-height: 92vh; max-width: 920px; width: calc(100% - 32px) !important; }
+.slow-query-dialog .el-dialog__body { max-height: calc(92vh - 72px); overflow-y: auto; padding-bottom: 20px; }
 @media (max-width: 760px) {
   .slow-query-dialog { margin-top: 5vh !important; }
   .slow-query-dialog .el-dialog__body { padding: 10px 14px 18px; }
