@@ -9,9 +9,29 @@ class ApplicationServiceBase(BaseModel):
     project_name: str = Field(default="", max_length=100)
     project_owner: str = Field(default="", max_length=100)
     project_group: str = Field(default="", max_length=100)
+    databases: list[str] = Field(default_factory=list, max_length=50)
     repository_url: str = Field(default="", max_length=500)
     jenkins_url: str = Field(default="", max_length=500)
     remark: str = Field(default="", max_length=500)
+
+    @field_validator("databases")
+    @classmethod
+    def normalize_databases(cls, values: list[str]) -> list[str]:
+        names: list[str] = []
+        seen: set[str] = set()
+        for value in values:
+            name = str(value or "").strip().lower()
+            if not name:
+                continue
+            if len(name) > 128:
+                raise ValueError("数据库名称不能超过 128 个字符")
+            if name in seen:
+                continue
+            seen.add(name)
+            names.append(name)
+        if len(",".join(names)) > 1000:
+            raise ValueError("关联数据库总长度不能超过 1000 个字符")
+        return names
 
     @field_validator("repository_url", "jenkins_url")
     @classmethod

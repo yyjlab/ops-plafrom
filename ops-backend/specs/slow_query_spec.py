@@ -14,6 +14,7 @@ from sqlalchemy.orm import sessionmaker
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.models.slow_query import SlowQueryEvent, SlowQueryFingerprint, SlowQueryGovernanceHistory, SlowQuerySyncRun
+from app.models.application import Application
 from app.core.deps import require_slow_query_access, require_system_admin
 from app.schemas.slow_query import SlowQueryGovernanceUpdate
 from app.services import slow_query_scheduler
@@ -234,6 +235,16 @@ class SlowQuerySyncTransactionSpec(unittest.TestCase):
     def setUp(self):
         self.engine = create_engine("sqlite:///:memory:")
         statements = [
+            """CREATE TABLE application (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(100) NOT NULL,
+                description VARCHAR(500) NOT NULL DEFAULT '', project_name VARCHAR(100) NOT NULL DEFAULT '',
+                project_owner VARCHAR(100) NOT NULL DEFAULT '', project_group VARCHAR(100) NOT NULL DEFAULT '',
+                database_names VARCHAR(1000) NOT NULL DEFAULT '', repository_url VARCHAR(500) NOT NULL DEFAULT '',
+                jenkins_url VARCHAR(500) NOT NULL DEFAULT '', is_deleted INTEGER NOT NULL DEFAULT 0,
+                delete_user BIGINT, delete_time DATETIME, create_user BIGINT,
+                create_time DATETIME DEFAULT CURRENT_TIMESTAMP, update_user BIGINT,
+                update_time DATETIME DEFAULT CURRENT_TIMESTAMP
+            )""",
             """CREATE TABLE slow_query_fingerprint (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, fingerprint VARCHAR(64) NOT NULL UNIQUE,
                 instance_id VARCHAR(128) NOT NULL DEFAULT '', host VARCHAR(128) NOT NULL DEFAULT '',
@@ -427,6 +438,106 @@ class SlowQuerySyncTransactionSpec(unittest.TestCase):
             self.assertEqual(fingerprint.sample_raw_sql, event["sample_raw_sql"])
             self.assertEqual(fingerprint.sample_occurred_at, event["sample_occurred_at"])
             self.assertEqual(fingerprint.sample_stream_name, "long-query-pro")
+
+    def test_database_mapping_assigns_new_pending_fingerprint_project_group(self):
+        now = datetime(2026, 9, 14, 11, 20)
+        event = parse_lts_log(self._logs(1)[0], "group/pro-id", "long-query-pro")
+        event["database_name"] = "Market"
+        service = SlowQuerySyncService(gateway=SimpleNamespace())
+
+        with self.Session() as db:
+            db.add(Application(name="recovery-market", project_group="处置组", database_names="market"))
+            db.commit()
+
+        with patch("app.services.slow_query_service.SessionLocal", self.Session):
+            run_id = self._create_run(now)
+            self.assertEqual(service._persist_batch(run_id, [event]), (1, 0))
+
+        with self.Session() as db:
+            fingerprint = db.query(SlowQueryFingerprint).one()
+            self.assertEqual(fingerprint.project_group, "处置组")
+            self.assertEqual(fingerprint.owner, "")
+
+    def test_database_mapping_backfills_untouched_pending_fingerprint(self):
+        now = datetime(2026, 9, 14, 11, 20)
+        event = parse_lts_log(self._logs(1)[0], "group/pro-id", "long-query-pro")
+        event["database_name"] = "market"
+        service = SlowQuerySyncService(gateway=SimpleNamespace())
+
+        with patch("app.services.slow_query_service.SessionLocal", self.Session):
+            first_run_id = self._create_run(now)
+            self.assertEqual(service._persist_batch(first_run_id, [event]), (1, 0))
+            with self.Session() as db:
+                db.add(Application(name="recovery-market", project_group="处置组", database_names="market"))
+                db.commit()
+
+            retry_run_id = self._create_run(now)
+            self.assertEqual(service._persist_batch(retry_run_id, [event]), (0, 1))
+
+        with self.Session() as db:
+            fingerprint = db.query(SlowQueryFingerprint).one()
+            self.assertEqual(fingerprint.project_group, "处置组")
+            self.assertEqual(fingerprint.governance_status, "pending")
+
+    def test_database_mapping_does_not_overwrite_manually_governed_fingerprint(self):
+        now = datetime(2026, 9, 14, 11, 20)
+        event = parse_lts_log(self._logs(1)[0], "group/pro-id", "long-query-pro")
+        event["database_name"] = "market"
+        service = SlowQuerySyncService(gateway=SimpleNamespace())
+
+        with patch("app.services.slow_query_service.SessionLocal", self.Session):
+            first_run_id = self._create_run(now)
+            self.assertEqual(service._persist_batch(first_run_id, [event]), (1, 0))
+            with self.Session() as db:
+                fingerprint = db.query(SlowQueryFingerprint).one()
+                fingerprint.governance_status = "processing"
+                fingerprint.project_group = "人工项目组"
+                fingerprint.owner = "alice"
+                fingerprint.governance_updated_at = now
+                db.commit()
+                db.add(Application(name="recovery-market", project_group="处置组", database_names="market"))
+                db.commit()
+
+            retry_run_id = self._create_run(now)
+            self.assertEqual(service._persist_batch(retry_run_id, [event]), (0, 1))
+
+        with self.Session() as db:
+            fingerprint = db.query(SlowQueryFingerprint).one()
+            self.assertEqual(fingerprint.project_group, "人工项目组")
+            self.assertEqual(fingerprint.owner, "alice")
+            self.assertEqual(fingerprint.governance_status, "processing")
+
+    def test_project_group_refresh_updates_only_untouched_pending_fingerprints(self):
+        now = datetime(2026, 9, 14, 11, 20)
+        with self.Session() as db:
+            db.add_all([
+                Application(name="recovery-market", project_group="处置组", database_names="market"),
+                SlowQueryFingerprint(
+                    fingerprint="d" * 64, database_name="market", normalized_sql="SELECT * FROM a",
+                    first_seen_at=now, last_seen_at=now,
+                ),
+                SlowQueryFingerprint(
+                    fingerprint="e" * 64, database_name="market", normalized_sql="SELECT * FROM b",
+                    project_group="人工项目组", first_seen_at=now, last_seen_at=now,
+                ),
+                SlowQueryFingerprint(
+                    fingerprint="f" * 64, database_name="market", normalized_sql="SELECT * FROM c",
+                    governance_status="processing", owner="alice", first_seen_at=now, last_seen_at=now,
+                    governance_updated_at=now,
+                ),
+            ])
+            db.commit()
+
+        with patch("app.services.slow_query_service.SessionLocal", self.Session):
+            updated = SlowQueryReportService().refresh_unassigned_project_groups(99, "admin", batch_size=1)
+
+        self.assertEqual(updated, 1)
+        with self.Session() as db:
+            fingerprints = {item.fingerprint: item for item in db.query(SlowQueryFingerprint).all()}
+            self.assertEqual(fingerprints["d" * 64].project_group, "处置组")
+            self.assertEqual(fingerprints["d" * 64].update_user, 99)
+            self.assertEqual(fingerprints["e" * 64].project_group, "人工项目组")
+            self.assertEqual(fingerprints["f" * 64].project_group, "")
 
     def test_same_log_from_two_streams_is_not_cross_stream_deduplicated(self):
         now = datetime(2026, 9, 14, 11, 20)
@@ -788,11 +899,13 @@ class SlowQuerySyncTransactionSpec(unittest.TestCase):
         now = datetime(2026, 9, 14, 12)
         with self.Session() as db:
             recurring = SlowQueryFingerprint(
-                fingerprint="1" * 64, database_name="orders", normalized_sql="SELECT * FROM orders",
+                fingerprint="1" * 64, instance_id="recycle-rds", database_name="orders",
+                normalized_sql="SELECT * FROM orders", project_group="回收组", governance_status="pending",
                 first_seen_at=now - timedelta(days=4), last_seen_at=now,
             )
             occasional = SlowQueryFingerprint(
-                fingerprint="2" * 64, database_name="orders", normalized_sql="SELECT * FROM payments",
+                fingerprint="2" * 64, instance_id="dispose-rds", database_name="orders",
+                normalized_sql="SELECT * FROM payments", project_group="处置组", governance_status="resolved",
                 first_seen_at=now, last_seen_at=now,
             )
             db.add_all([recurring, occasional])
@@ -816,6 +929,19 @@ class SlowQuerySyncTransactionSpec(unittest.TestCase):
             ascending = SlowQueryReportService().list_fingerprints(
                 days=7, page=1, page_size=10, rank_by="total_time", sort_order="asc"
             )
+            group_result = SlowQueryReportService().list_fingerprints(
+                days=7, page=1, page_size=10, project_group="回收组"
+            )
+            group_overview = SlowQueryReportService().overview(7, project_group="回收组")
+            group_trend = SlowQueryReportService().trend(7, project_group="回收组")
+            filtered_overview = SlowQueryReportService().overview(
+                7, instance_id="recycle-rds", database_name="orders", project_group="回收组",
+                status="pending", keyword="orders", active_days_min=2
+            )
+            filtered_trend = SlowQueryReportService().trend(
+                7, instance_id="recycle-rds", database_name="orders", project_group="回收组",
+                status="pending", keyword="orders", active_days_min=2
+            )
 
         self.assertEqual(result["total"], 1)
         self.assertEqual(result["items"][0]["normalized_sql"], "SELECT * FROM orders")
@@ -823,6 +949,15 @@ class SlowQuerySyncTransactionSpec(unittest.TestCase):
         self.assertEqual([item["normalized_sql"] for item in ascending["items"]], [
             "SELECT * FROM orders", "SELECT * FROM payments"
         ])
+        self.assertEqual(group_result["total"], 1)
+        self.assertEqual(group_result["items"][0]["project_group"], "回收组")
+        self.assertEqual(group_overview["event_count"], 3)
+        self.assertEqual(group_overview["fingerprint_count"], 1)
+        self.assertEqual(group_overview["total_query_time"], 9.0)
+        self.assertEqual(sum(item["event_count"] for item in group_trend), 3)
+        self.assertEqual(filtered_overview["event_count"], 3)
+        self.assertEqual(filtered_overview["fingerprint_count"], 1)
+        self.assertEqual(sum(item["event_count"] for item in filtered_trend), 3)
 
     def test_only_failed_sync_run_can_be_retried_with_its_original_window(self):
         now = datetime(2026, 9, 14, 11, 20)

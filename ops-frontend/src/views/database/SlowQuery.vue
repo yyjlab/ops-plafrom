@@ -11,6 +11,7 @@
           <span v-if="overview.latest_sync && overview.latest_sync.error_message" class="sync-error">{{ overview.latest_sync.error_message }}</span>
         </div>
         <el-button icon="el-icon-document" @click="openSyncRuns">同步记录</el-button>
+        <el-button v-if="isAdmin" icon="el-icon-connection" :loading="refreshingProjectGroups" :disabled="refreshingProjectGroups" @click="refreshProjectGroups">刷新归属</el-button>
         <el-button
           v-if="isAdmin"
           icon="el-icon-refresh"
@@ -53,6 +54,9 @@
       <el-select v-model="query.database_name" clearable filterable placeholder="全部数据库" size="small" @change="search">
         <el-option v-for="item in filterOptions.databases" :key="item" :label="item" :value="item" />
       </el-select>
+      <el-select v-if="activeView === 'issues'" v-model="query.project_group" clearable filterable placeholder="全部项目组" size="small" @change="search">
+        <el-option v-for="item in filterOptions.project_groups" :key="item" :label="item" :value="item" />
+      </el-select>
       <el-select v-if="activeView === 'governance'" v-model="governanceProjectGroup" clearable filterable placeholder="全部项目组" size="small" @change="resetGovernancePage">
         <el-option v-for="item in filterOptions.project_groups" :key="item" :label="item" :value="item" />
       </el-select>
@@ -65,7 +69,7 @@
       <el-select v-else v-model="governanceOwner" clearable filterable placeholder="全部负责人" size="small" @change="resetGovernancePage">
         <el-option v-for="item in filterOptions.owners" :key="item" :label="item" :value="item" />
       </el-select>
-      <el-input v-model.trim="query.keyword" clearable :placeholder="activeView === 'governance' ? '搜索 SQL、数据库或项目组' : '搜索 SQL、数据库或负责人'" size="small" @keyup.enter.native="search" />
+      <el-input v-model.trim="query.keyword" clearable :placeholder="activeView === 'governance' ? '搜索 SQL、数据库或项目组' : '搜索 SQL、数据库、项目组或负责人'" size="small" @keyup.enter.native="search" />
       <div class="filter-actions">
         <el-button v-if="activeView === 'governance'" icon="el-icon-user" size="small" :disabled="!currentOwner" @click="showMine">只看我的</el-button>
         <el-button type="primary" icon="el-icon-search" size="small" @click="search">查询</el-button>
@@ -104,13 +108,14 @@
             </template>
           </el-table-column>
           <el-table-column prop="database_name" label="数据库" width="130" />
+          <el-table-column label="项目组" width="130" show-overflow-tooltip><template slot-scope="{ row }"><div>{{ row.project_group || '未分配' }}</div><small>{{ row.owner || '未分配负责人' }}</small></template></el-table-column>
           <el-table-column prop="event_count" label="次数" width="85" sortable="custom" />
           <el-table-column prop="total_query_time" label="累计 / 平均耗时" width="145" sortable="custom">
             <template slot-scope="{ row }"><div>{{ formatDuration(row.total_query_time) }}</div><small>{{ formatSeconds(row.avg_query_time) }}/次</small></template>
           </el-table-column>
           <el-table-column prop="max_query_time" label="最大耗时" width="100" sortable="custom"><template slot-scope="{ row }">{{ formatSeconds(row.max_query_time) }}</template></el-table-column>
           <el-table-column prop="max_rows_examined" label="最大扫描行" width="120" sortable="custom"><template slot-scope="{ row }">{{ formatNumber(row.max_rows_examined) }}</template></el-table-column>
-          <el-table-column prop="active_days" label="活跃天" width="85" sortable="custom" />
+          <el-table-column prop="active_days" label="活跃天" width="100" sortable="custom" />
           <el-table-column prop="killed_count" label="Kill" width="75" sortable="custom"><template slot-scope="{ row }"><span :class="{ danger: row.killed_count }">{{ row.killed_count }}</span></template></el-table-column>
           <el-table-column label="治理" width="105"><template slot-scope="{ row }"><el-tag size="mini" :type="statusType(row.governance_status)">{{ statusLabel(row.governance_status) }}</el-tag></template></el-table-column>
           <el-table-column prop="last_seen_at" label="最近出现" width="165" />
@@ -120,7 +125,7 @@
           <div v-for="(row, index) in items" :key="row.id" class="sql-card" @click="openDetail(row)">
             <div class="sql-card-head"><span>#{{ tableIndex(index) }}</span><el-tag size="mini" :type="statusType(row.governance_status)">{{ statusLabel(row.governance_status) }}</el-tag></div>
             <div class="mobile-sql">{{ row.normalized_sql }}</div>
-            <div class="sql-meta">数据库：{{ row.database_name || '-' }}</div>
+            <div class="sql-meta">数据库：{{ row.database_name || '-' }} · 项目组：{{ row.project_group || '未分配' }}</div>
             <div class="mobile-metrics">
               <span><small>次数</small>{{ row.event_count }}</span>
               <span><small>累计耗时</small>{{ formatDuration(row.total_query_time) }}</span>
@@ -319,6 +324,7 @@ import * as echarts from 'echarts'
 import Pagination from '@/components/Pagination'
 import {
   getSlowQueries, getSlowQueryDetail, getSlowQueryFilters, getSlowQueryGovernanceSummary, getSlowQueryOverview,
+  refreshSlowQueryProjectGroups,
   getSlowQuerySyncRuns, getSlowQueryTrend, startSlowQuerySync, updateSlowQueryGovernance
 } from '@/api/slow-query'
 
@@ -327,13 +333,13 @@ export default {
   components: { Pagination },
   data() {
     return {
-      loading: false, syncing: false, saving: false, detailLoading: false, syncRunsLoading: false,
+      loading: false, syncing: false, saving: false, detailLoading: false, syncRunsLoading: false, refreshingProjectGroups: false,
       activeView: 'issues',
       governancePeriod: 'quarter',
       governanceProjectGroup: '',
       governanceOwner: '',
       distributionDimension: 'group',
-      query: { days: 7, page: 1, limit: 10, instance_id: '', database_name: '', status: '', keyword: '', active_days_min: 0, rank_by: 'total_time', sort_order: 'desc' },
+      query: { days: 7, page: 1, limit: 10, instance_id: '', database_name: '', project_group: '', status: '', keyword: '', active_days_min: 0, rank_by: 'total_time', sort_order: 'desc' },
       overview: {}, trend: [], items: [], total: 0, filterOptions: { instances: [], databases: [], owners: [], project_groups: [] },
       governanceSummary: { summary: {}, groups: [], owners: [], effects: [], effects_total: 0 },
       governanceEffectsPage: 1, governanceEffectsLimit: 10,
@@ -404,7 +410,15 @@ export default {
     loadAll() {
       const requestVersion = ++this.requestVersion
       this.loading = true
-      const params = { days: this.query.days }
+      const params = {
+        days: this.query.days,
+        instance_id: this.query.instance_id,
+        database_name: this.query.database_name,
+        project_group: this.query.project_group,
+        status: this.query.status,
+        keyword: this.query.keyword,
+        active_days_min: this.query.active_days_min
+      }
       const governanceParams = this.governanceParams()
       return Promise.all([getSlowQueryOverview(params), getSlowQueryTrend(params), this.fetchList(), getSlowQueryGovernanceSummary(governanceParams)]).then(([overview, trend, list, governance]) => {
         if (requestVersion !== this.requestVersion) return
@@ -444,7 +458,7 @@ export default {
       else this.loadAll()
     },
     resetFilters() {
-      this.query = { days: 7, page: 1, limit: 10, instance_id: '', database_name: '', status: '', keyword: '', active_days_min: 0, rank_by: 'total_time', sort_order: 'desc' }
+      this.query = { days: 7, page: 1, limit: 10, instance_id: '', database_name: '', project_group: '', status: '', keyword: '', active_days_min: 0, rank_by: 'total_time', sort_order: 'desc' }
       this.governanceProjectGroup = ''
       this.governanceOwner = ''
       this.governanceEffectsPage = 1
@@ -455,7 +469,7 @@ export default {
       return {
         period: this.governancePeriod,
         database_name: this.query.database_name,
-        project_group: this.governanceProjectGroup,
+        project_group: this.activeView === 'issues' ? this.query.project_group : this.governanceProjectGroup,
         owner: this.governanceOwner,
         keyword: this.query.keyword,
         effects_page: this.governanceEffectsPage,
@@ -518,6 +532,17 @@ export default {
       if (!this.isAdmin || this.syncing) return
       this.syncForm = { mode: 'recent', window: [] }
       this.syncDialogVisible = true
+    },
+    refreshProjectGroups() {
+      if (!this.isAdmin || this.refreshingProjectGroups) return
+      this.$confirm('将按应用服务维护的数据库补齐未认领、未人工维护的慢 SQL 项目组；不会改动负责人、治理状态或已治理记录。', '刷新项目组归属', { type: 'warning' }).then(() => {
+        this.refreshingProjectGroups = true
+        return refreshSlowQueryProjectGroups()
+      }).then(res => {
+        this.$message.success(res.msg)
+        this.loadFilters()
+        this.loadAll()
+      }).catch(() => {}).finally(() => { this.refreshingProjectGroups = false })
     },
     submitSync() {
       if (!this.isAdmin || this.syncing) return
@@ -679,11 +704,12 @@ export default {
 .summary-action { appearance: none; background: #fff; border: 0; border-right: 1px solid #edf0f5; cursor: pointer; font: inherit; text-align: left; }
 .summary-action:hover, .summary-action:focus { background: #f7fbff; outline: 0; }
 .summary-action:focus-visible { box-shadow: inset 0 0 0 2px #409eff; }
-.filter-toolbar { align-items: center; display: grid; gap: 10px; grid-template-columns: auto 165px 165px minmax(240px, 1fr) auto; }
+.filter-toolbar { align-items: center; display: grid; gap: 10px; grid-template-columns: auto 165px 165px 165px minmax(240px, 1fr) auto; }
 .filter-toolbar.governance-toolbar { grid-template-columns: auto 145px 145px 145px minmax(220px, 1fr) auto; }
 .filter-toolbar .el-input, .filter-toolbar .el-select { max-width: none; min-width: 0; width: 100%; }
 .filter-actions { display: flex; gap: 8px; justify-content: flex-end; }
 .filter-actions .el-button { margin-left: 0; }
+.slow-query-page ::v-deep .el-table th > .cell { white-space: nowrap; }
 .analysis-band, .ranking-section { background: #fff; border-top: 1px solid #e7ebf0; margin-top: 18px; padding-top: 18px; }
 .governance-section { background: #fff; border-top: 1px solid #e7ebf0; margin-top: 18px; padding-top: 18px; }
 .section-heading { justify-content: space-between; margin-bottom: 12px; }
@@ -732,6 +758,9 @@ h4 { color: #33415c; font-size: 14px; margin: 18px 0 9px; }
 .empty-mobile { color: #909399; padding: 28px; text-align: center; }
 
 @media (max-width: 1280px) {
+  .filter-toolbar { grid-template-columns: auto repeat(3, minmax(130px, 1fr)); }
+  .filter-toolbar > .el-input { grid-column: 1 / span 3; }
+  .filter-toolbar > .filter-actions { grid-column: 4; }
   .filter-toolbar.governance-toolbar { grid-template-columns: auto repeat(3, minmax(130px, 1fr)); }
   .governance-toolbar > .el-input { grid-column: 1 / span 3; }
   .governance-toolbar > .filter-actions { grid-column: 4; }

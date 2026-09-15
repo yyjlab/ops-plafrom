@@ -65,6 +65,7 @@ CREATE TABLE IF NOT EXISTS `application` (
   `project_name` VARCHAR(100) NOT NULL DEFAULT '' COMMENT '项目名称',
   `project_owner` VARCHAR(100) NOT NULL DEFAULT '' COMMENT '项目负责人',
   `project_group` VARCHAR(100) NOT NULL DEFAULT '' COMMENT '项目组',
+  `database_names` VARCHAR(1000) NOT NULL DEFAULT '' COMMENT '关联数据库，逗号分隔',
   `repository_url` VARCHAR(500) NOT NULL DEFAULT '' COMMENT '代码地址',
   `jenkins_url` VARCHAR(500) NOT NULL DEFAULT '' COMMENT 'Jenkins 地址',
   `is_deleted` TINYINT NOT NULL DEFAULT 0 COMMENT '是否删除：0否 1是',

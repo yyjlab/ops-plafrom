@@ -49,6 +49,42 @@ def _integer(value: Any, default: int = 0) -> int:
         return default
 
 
+def _database_key(value: str | None) -> str:
+    return str(value or "").strip().lower()
+
+
+def _application_database_groups(db, database_names: set[str]) -> dict[str, str]:
+    """Return the active application-service project group for each requested database."""
+    requested = {_database_key(name) for name in database_names if _database_key(name)}
+    if not requested:
+        return {}
+    groups: dict[str, str] = {}
+    rows = db.query(Application.database_names, Application.project_group).filter(
+        Application.is_deleted == 0,
+        Application.database_names != "",
+        Application.project_group != "",
+    ).all()
+    for database_names_value, project_group in rows:
+        group = str(project_group or "").strip()
+        if not group:
+            continue
+        for name in str(database_names_value or "").split(","):
+            database_name = _database_key(name)
+            if database_name in requested:
+                groups.setdefault(database_name, group)
+    return groups
+
+
+def _can_auto_assign_project_group(fingerprint: SlowQueryFingerprint) -> bool:
+    return (
+        fingerprint.governance_status == "pending"
+        and not str(fingerprint.project_group or "").strip()
+        and not str(fingerprint.owner or "").strip()
+        and not str(fingerprint.remark or "").strip()
+        and fingerprint.governance_updated_at is None
+    )
+
+
 def _normalized_token_value(token: Any) -> str:
     token_type = getattr(token, "ttype", None)
     if token_type in sql_tokens.Comment:
@@ -631,6 +667,9 @@ class SlowQuerySyncService:
                     SlowQueryFingerprint.fingerprint.in_(fingerprint_keys)
                 ).all()
                 fingerprint_cache.update({item.fingerprint: item for item in fingerprints})
+            database_groups = _application_database_groups(
+                db, {item["database_name"] for item in sample_candidates.values()}
+            )
             new_fingerprints = []
             for fingerprint_key, item in fingerprint_samples.items():
                 if fingerprint_key in fingerprint_cache:
@@ -647,6 +686,7 @@ class SlowQuerySyncService:
                     sample_occurred_at=item["sample_occurred_at"],
                     sample_stream_name=item["sample_stream_name"],
                     sample_truncated=item["sample_truncated"],
+                    project_group=database_groups.get(_database_key(item["database_name"]), ""),
                     first_seen_at=item["occurred_at"],
                     last_seen_at=item["occurred_at"],
                 )
@@ -662,6 +702,9 @@ class SlowQuerySyncService:
                 fingerprint = fingerprint_cache.get(fingerprint_key)
                 if not fingerprint:
                     continue
+                project_group = database_groups.get(_database_key(item["database_name"]), "")
+                if project_group and _can_auto_assign_project_group(fingerprint):
+                    fingerprint.project_group = project_group
                 if (
                     fingerprint.sample_occurred_at is None
                     or item["sample_occurred_at"] > fingerprint.sample_occurred_at
@@ -802,6 +845,55 @@ class SlowQuerySyncService:
 
 
 class SlowQueryReportService:
+    def refresh_unassigned_project_groups(
+        self, user_id: int, user_name: str = "", batch_size: int = 500
+    ) -> int:
+        """Backfill only untouched pending fingerprints from application database mappings."""
+        db = SessionLocal()
+        try:
+            candidates = db.query(SlowQueryFingerprint).filter(
+                SlowQueryFingerprint.governance_status == "pending",
+                SlowQueryFingerprint.project_group == "",
+                SlowQueryFingerprint.owner == "",
+                SlowQueryFingerprint.remark == "",
+                SlowQueryFingerprint.governance_updated_at.is_(None),
+            )
+            database_names = {row[0] for row in candidates.with_entities(
+                SlowQueryFingerprint.database_name
+            ).distinct().all()}
+            database_groups = _application_database_groups(db, database_names)
+            if not database_groups:
+                return 0
+
+            updated = 0
+            last_id = 0
+            while True:
+                rows = candidates.filter(SlowQueryFingerprint.id > last_id).order_by(
+                    SlowQueryFingerprint.id.asc()
+                ).limit(batch_size).all()
+                if not rows:
+                    break
+                last_id = rows[-1].id
+                changed = 0
+                for fingerprint in rows:
+                    project_group = database_groups.get(_database_key(fingerprint.database_name), "")
+                    if project_group and _can_auto_assign_project_group(fingerprint):
+                        fingerprint.project_group = project_group
+                        fingerprint.update_user = user_id
+                        changed += 1
+                if changed:
+                    db.commit()
+                    updated += changed
+            logger.info(
+                "Slow-query project-group refresh completed: user=%s updated=%s", user_name, updated
+            )
+            return updated
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
     @staticmethod
     def _window_start(days: int) -> datetime:
         return datetime.combine(beijing_now().date() - timedelta(days=days - 1), time.min)
@@ -833,24 +925,81 @@ class SlowQueryReportService:
             "error_message": run.error_message,
         }
 
-    def overview(self, days: int) -> dict[str, Any]:
+    @staticmethod
+    def _filtered_fingerprint_ids(
+        db: Any,
+        start: datetime,
+        instance_id: str = "",
+        database_name: str = "",
+        project_group: str = "",
+        status: str = "",
+        keyword: str = "",
+        active_days_min: int = 0,
+    ):
+        stats = db.query(
+            SlowQueryEvent.fingerprint_id.label("fingerprint_id"),
+            func.count(func.distinct(func.date(SlowQueryEvent.occurred_at))).label("active_days"),
+        ).filter(SlowQueryEvent.occurred_at >= start).group_by(
+            SlowQueryEvent.fingerprint_id
+        ).subquery()
+        query = db.query(stats.c.fingerprint_id).join(
+            SlowQueryFingerprint, SlowQueryFingerprint.id == stats.c.fingerprint_id
+        )
+        if instance_id:
+            query = query.filter(SlowQueryFingerprint.instance_id == instance_id)
+        if database_name:
+            query = query.filter(SlowQueryFingerprint.database_name == database_name)
+        if project_group:
+            query = query.filter(SlowQueryFingerprint.project_group == project_group.strip())
+        if status:
+            query = query.filter(SlowQueryFingerprint.governance_status == status)
+        if active_days_min:
+            query = query.filter(stats.c.active_days >= active_days_min)
+        if keyword:
+            term = f"%{keyword.strip()}%"
+            query = query.filter(or_(
+                SlowQueryFingerprint.normalized_sql.like(term),
+                SlowQueryFingerprint.instance_id.like(term),
+                SlowQueryFingerprint.database_name.like(term),
+                SlowQueryFingerprint.project_group.like(term),
+                SlowQueryFingerprint.owner.like(term),
+            ))
+        return query.subquery()
+
+    def overview(
+        self,
+        days: int,
+        instance_id: str = "",
+        database_name: str = "",
+        project_group: str = "",
+        status: str = "",
+        keyword: str = "",
+        active_days_min: int = 0,
+    ) -> dict[str, Any]:
         db = SessionLocal()
         try:
             start = self._window_start(days)
+            fingerprint_ids = self._filtered_fingerprint_ids(
+                db, start, instance_id, database_name, project_group, status, keyword, active_days_min
+            )
             totals = db.query(
                 func.count(SlowQueryEvent.id),
                 func.count(func.distinct(SlowQueryEvent.fingerprint_id)),
                 func.coalesce(func.sum(SlowQueryEvent.query_time), 0),
                 func.coalesce(func.sum(SlowQueryEvent.killed), 0),
-            ).filter(SlowQueryEvent.occurred_at >= start).one()
+            ).filter(
+                SlowQueryEvent.occurred_at >= start,
+                SlowQueryEvent.fingerprint_id.in_(db.query(fingerprint_ids.c.fingerprint_id)),
+            ).one()
             recurring = db.query(SlowQueryEvent.fingerprint_id).filter(
-                SlowQueryEvent.occurred_at >= start
+                SlowQueryEvent.occurred_at >= start,
+                SlowQueryEvent.fingerprint_id.in_(db.query(fingerprint_ids.c.fingerprint_id)),
             ).group_by(SlowQueryEvent.fingerprint_id).having(
                 func.count(func.distinct(func.date(SlowQueryEvent.occurred_at))) >= min(5, days)
             ).count()
-            databases = db.query(func.count(func.distinct(SlowQueryFingerprint.database_name))).join(
-                SlowQueryEvent, SlowQueryEvent.fingerprint_id == SlowQueryFingerprint.id
-            ).filter(SlowQueryEvent.occurred_at >= start).scalar() or 0
+            databases = db.query(func.count(func.distinct(SlowQueryFingerprint.database_name))).filter(
+                SlowQueryFingerprint.id.in_(db.query(fingerprint_ids.c.fingerprint_id))
+            ).scalar() or 0
             return {
                 "days": days,
                 "event_count": totals[0] or 0,
@@ -867,16 +1016,32 @@ class SlowQueryReportService:
         finally:
             db.close()
 
-    def trend(self, days: int) -> list[dict[str, Any]]:
+    def trend(
+        self,
+        days: int,
+        instance_id: str = "",
+        database_name: str = "",
+        project_group: str = "",
+        status: str = "",
+        keyword: str = "",
+        active_days_min: int = 0,
+    ) -> list[dict[str, Any]]:
         db = SessionLocal()
         try:
             start = self._window_start(days)
+            fingerprint_ids = self._filtered_fingerprint_ids(
+                db, start, instance_id, database_name, project_group, status, keyword, active_days_min
+            )
             rows = db.query(
                 func.date(SlowQueryEvent.occurred_at).label("day"),
                 func.count(SlowQueryEvent.id).label("event_count"),
                 func.coalesce(func.sum(SlowQueryEvent.query_time), 0).label("total_query_time"),
                 func.coalesce(func.sum(SlowQueryEvent.killed), 0).label("killed_count"),
-            ).filter(SlowQueryEvent.occurred_at >= start).group_by(
+            ).filter(
+                SlowQueryEvent.occurred_at >= start,
+                SlowQueryEvent.fingerprint_id.in_(db.query(fingerprint_ids.c.fingerprint_id)),
+            )
+            rows = rows.group_by(
                 func.date(SlowQueryEvent.occurred_at)
             ).order_by(func.date(SlowQueryEvent.occurred_at)).all()
             values = {str(row.day): row for row in rows}
@@ -1100,6 +1265,7 @@ class SlowQueryReportService:
         page_size: int,
         instance_id: str = "",
         database_name: str = "",
+        project_group: str = "",
         status: str = "",
         keyword: str = "",
         active_days_min: int = 0,
@@ -1126,6 +1292,8 @@ class SlowQueryReportService:
                 query = query.filter(SlowQueryFingerprint.instance_id == instance_id)
             if database_name:
                 query = query.filter(SlowQueryFingerprint.database_name == database_name)
+            if project_group:
+                query = query.filter(SlowQueryFingerprint.project_group == project_group.strip())
             if status:
                 query = query.filter(SlowQueryFingerprint.governance_status == status)
             if active_days_min:

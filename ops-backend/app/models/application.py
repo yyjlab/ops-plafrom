@@ -13,6 +13,7 @@ class Application(AuditColumns, Base):
     project_name = Column(String(100), default="")
     project_owner = Column(String(100), default="")
     project_group = Column(String(100), default="")
+    database_names = Column(String(1000), nullable=False, default="", comment="关联数据库，逗号分隔")
     repository_url = Column(String(500), default="")
     jenkins_url = Column(String(500), default="")
     is_deleted = Column(Integer, nullable=False, default=0, index=True)

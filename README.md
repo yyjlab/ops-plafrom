@@ -93,17 +93,17 @@ ops-platform/
 
 | 文档 | 用途 |
 | --- | --- |
-| [AGENTS.md](AGENTS.md) | 仓库级工作契约、高风险边界、ExecPlan 触发条件和完成定义。 |
+| [AGENTS.md](AGENTS.md) | 仓库级工作契约、高风险边界和完成定义。 |
 | [CLAUDE.md](CLAUDE.md) | Claude Code 兼容入口，通过原生导入复用同一份 Agent 约束。 |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | 系统上下文、模块边界、关键数据流和部署约束。 |
-| [PLANS.md](PLANS.md) | 复杂或高风险任务的计划格式、更新要求和归档方式。 |
+| [PLANS.md](PLANS.md) | 用户明确要求独立实施方案时使用的计划格式。 |
 | [docs/constraints.md](docs/constraints.md) | 长期不变量、保护措施及对应验证证据。 |
 | [docs/verification-guide.md](docs/verification-guide.md) | 按风险选择静态检查、测试、构建和人工验收。 |
 | [docs/code-review.md](docs/code-review.md) | Review 严重度、检查顺序和发布专项检查。 |
 | [docs/operations-runbook.md](docs/operations-runbook.md) | 上线后的观测、故障定位、停止与恢复边界。 |
 | [docs/decisions/README.md](docs/decisions/README.md) | 跨任务长期架构决策的 ADR 记录方式。 |
 
-跨前后端或数据库、涉及生产发布和外部写操作、需要多个里程碑的任务，应先在 `docs/exec-plans/active/` 创建 ExecPlan，实施中持续更新决策和证据，完成后归档到 `docs/exec-plans/completed/`。普通小改动可以在开发记录或 PR 中完成同样的闭环。
+需求、关键决策、验证证据和上线观察点默认留在对话、提交说明或最接近模块的既有文档中，不为单项功能创建按日期堆积的过程文档。只有需要独立交接的实施方案且用户明确要求时，才使用 `docs/exec-plans/`。
 
 ## 技术栈
 
@@ -215,6 +215,8 @@ Get-Content -Raw ops-backend/app/sql/006_slow_query.sql | mysql -u ops_user -p o
 Get-Content -Raw ops-backend/app/sql/007_slow_query_governance_time.sql | mysql -u ops_user -p ops
 Get-Content -Raw ops-backend/app/sql/008_slow_query_governance_history.sql | mysql -u ops_user -p ops
 Get-Content -Raw ops-backend/app/sql/009_slow_query_project_group.sql | mysql -u ops_user -p ops
+# 010 为新增列：先按文件注释执行 SHOW COLUMNS 确认缺列后再执行。
+Get-Content -Raw ops-backend/app/sql/010_slow_query_location_sample.sql | mysql -u ops_user -p ops
 ```
 
 后端启动时只会创建缺失表，不会自动执行 `ALTER TABLE`、删除列、索引或历史数据。

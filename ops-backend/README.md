@@ -10,7 +10,7 @@ FastAPI 服务入口为 `app.main:app`，所有业务接口使用 `/api/v1` 前�
 
 启用定时任务失败通知前，请执行 [app/sql/005_task_failure_notification.sql](app/sql/005_task_failure_notification.sql)，并在系统配置中填写 SMTP 或钉钉机器人。
 
-已有数据库启用慢 SQL 治理前，请执行 [app/sql/006_slow_query.sql](app/sql/006_slow_query.sql)。已部署过慢 SQL 模块的环境还需依次执行 [app/sql/007_slow_query_governance_time.sql](app/sql/007_slow_query_governance_time.sql)、[app/sql/008_slow_query_governance_history.sql](app/sql/008_slow_query_governance_history.sql)、[app/sql/009_slow_query_project_group.sql](app/sql/009_slow_query_project_group.sql)，用于长期保留治理操作、项目组归属与成效快照，并为每个 SQL 指纹保留一条定位样本。
+已有数据库启用慢 SQL 治理前，请执行 [app/sql/006_slow_query.sql](app/sql/006_slow_query.sql)。已部署过慢 SQL 模块的环境还需依次执行 [app/sql/007_slow_query_governance_time.sql](app/sql/007_slow_query_governance_time.sql)、[app/sql/008_slow_query_governance_history.sql](app/sql/008_slow_query_governance_history.sql)、[app/sql/009_slow_query_project_group.sql](app/sql/009_slow_query_project_group.sql)。定位样本列由 [app/sql/010_slow_query_location_sample.sql](app/sql/010_slow_query_location_sample.sql) 增加，执行前应先按文件注释确认缺列。
 
 复制 `.env.dev.example` 为 `.env.dev` 后运行：
 

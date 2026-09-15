@@ -10,13 +10,35 @@ router = APIRouter(prefix="/api/v1/database/slow-queries", tags=["数据库 - �
 
 
 @router.get("/overview")
-def overview(days: int = Query(7, ge=1, le=30), _=Depends(require_slow_query_access)):
-    return ApiResponse.ok(data=SlowQueryReportService().overview(days))
+def overview(
+    days: int = Query(7, ge=1, le=30),
+    instance_id: str = Query("", max_length=128),
+    database_name: str = Query("", max_length=128),
+    project_group: str = Query("", max_length=100),
+    status: str = Query("", pattern="^(|pending|processing|resolved|ignored)$"),
+    keyword: str = Query("", max_length=200),
+    active_days_min: int = Query(0, ge=0, le=30),
+    _=Depends(require_slow_query_access),
+):
+    return ApiResponse.ok(data=SlowQueryReportService().overview(
+        days, instance_id, database_name, project_group, status, keyword, active_days_min
+    ))
 
 
 @router.get("/trend")
-def trend(days: int = Query(7, ge=1, le=30), _=Depends(require_slow_query_access)):
-    return ApiResponse.ok(data=SlowQueryReportService().trend(days))
+def trend(
+    days: int = Query(7, ge=1, le=30),
+    instance_id: str = Query("", max_length=128),
+    database_name: str = Query("", max_length=128),
+    project_group: str = Query("", max_length=100),
+    status: str = Query("", pattern="^(|pending|processing|resolved|ignored)$"),
+    keyword: str = Query("", max_length=200),
+    active_days_min: int = Query(0, ge=0, le=30),
+    _=Depends(require_slow_query_access),
+):
+    return ApiResponse.ok(data=SlowQueryReportService().trend(
+        days, instance_id, database_name, project_group, status, keyword, active_days_min
+    ))
 
 
 @router.get("/governance-summary")
@@ -44,6 +66,14 @@ def governance_summary(
 @router.get("/filters")
 def filters(_=Depends(require_slow_query_access)):
     return ApiResponse.ok(data=SlowQueryReportService().filters())
+
+
+@router.post("/project-group-refresh")
+def refresh_project_groups(current_user=Depends(require_system_admin)):
+    updated_count = SlowQueryReportService().refresh_unassigned_project_groups(
+        current_user.id, current_user.username
+    )
+    return ApiResponse.ok(data={"updated_count": updated_count}, msg=f"已刷新 {updated_count} 条慢 SQL 的项目组归属")
 
 
 @router.get("/sync-runs")
@@ -96,6 +126,7 @@ def list_slow_queries(
     page_size: int = Query(10, ge=1, le=100),
     instance_id: str = Query("", max_length=128),
     database_name: str = Query("", max_length=128),
+    project_group: str = Query("", max_length=100),
     status: str = Query("", pattern="^(|pending|processing|resolved|ignored)$"),
     keyword: str = Query("", max_length=200),
     active_days_min: int = Query(0, ge=0, le=30),
@@ -109,6 +140,7 @@ def list_slow_queries(
         page_size=page_size,
         instance_id=instance_id,
         database_name=database_name,
+        project_group=project_group,
         status=status,
         keyword=keyword,
         active_days_min=active_days_min,

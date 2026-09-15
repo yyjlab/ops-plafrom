@@ -1,13 +1,14 @@
 from datetime import date, datetime, time, timedelta
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import case, func
+from sqlalchemy import case, func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.deps import get_current_user, get_db, require_system_admin
 from app.core.timezone import beijing_now, format_datetime
+from app.db.session import engine
 from app.models.application import Application, ReleaseBatch, ReleaseItem, ReleaseLog, ReleaseServiceTemplate
 from app.schemas.application import ApplicationServiceCreate, ApplicationServiceUpdate, PreReleaseCreate, ReleaseServiceTemplateCreate
 from app.schemas.common import ApiResponse
@@ -15,14 +16,65 @@ from app.services.release_service import default_interval, get_jenkins_console_t
 from app.services.release_status_service import ReleaseStatusService
 
 router = APIRouter(prefix="/api/v1", tags=["应用发布"])
+_DATABASE_MAPPING_LOCK = "ops-platform:application-database-mapping"
 
 
 def _service_dict(item: Application) -> dict:
-    return {"id": item.id, "service_name": item.name, "project_name": item.project_name or "", "project_owner": item.project_owner or "", "project_group": item.project_group or "", "repository_url": item.repository_url or "", "jenkins_url": item.jenkins_url or "", "remark": item.description or "", "create_time": format_datetime(item.create_time), "update_time": format_datetime(item.update_time)}
+    return {"id": item.id, "service_name": item.name, "project_name": item.project_name or "", "project_owner": item.project_owner or "", "project_group": item.project_group or "", "databases": _split_database_names(item.database_names), "repository_url": item.repository_url or "", "jenkins_url": item.jenkins_url or "", "remark": item.description or "", "create_time": format_datetime(item.create_time), "update_time": format_datetime(item.update_time)}
+
+
+def _split_database_names(value: str | None) -> list[str]:
+    return [name.strip().lower() for name in (value or "").split(",") if name.strip()]
+
+
+def _duplicate_database_message(
+    db: Session,
+    database_names: list[str],
+    excluded_id: int | None = None,
+) -> str | None:
+    if not database_names:
+        return None
+    query = db.query(Application).filter(Application.is_deleted == 0)
+    if excluded_id is not None:
+        query = query.filter(Application.id != excluded_id)
+    wanted = set(database_names)
+    for item in query.all():
+        duplicates = sorted(wanted.intersection(_split_database_names(item.database_names)))
+        if duplicates:
+            return f"数据库 {', '.join(duplicates)} 已关联服务“{item.name}”"
+    return None
+
+
+def _acquire_database_mapping_lock(db: Session):
+    if db.bind.dialect.name != "mysql":
+        return True
+    connection = engine.raw_connection()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT GET_LOCK(%s, %s)", (_DATABASE_MAPPING_LOCK, 5))
+            acquired = cursor.fetchone()[0] == 1
+        if acquired:
+            return connection
+    except Exception:
+        connection.close()
+        raise
+    connection.close()
+    return None
+
+
+def _release_database_mapping_lock(lock_connection) -> None:
+    if lock_connection is True:
+        return
+    try:
+        with lock_connection.cursor() as cursor:
+            cursor.execute("SELECT RELEASE_LOCK(%s)", (_DATABASE_MAPPING_LOCK,))
+    finally:
+        lock_connection.close()
 
 
 def _apply_service_data(item: Application, data: ApplicationServiceCreate | ApplicationServiceUpdate) -> None:
     item.name, item.project_name, item.project_owner, item.project_group = data.service_name.strip(), data.project_name.strip(), data.project_owner.strip(), data.project_group.strip()
+    item.database_names = ",".join(data.databases)
     item.repository_url, item.jenkins_url, item.description = data.repository_url, data.jenkins_url, data.remark.strip()
 
 
@@ -150,7 +202,13 @@ def list_application_services(
 ):
     query = db.query(Application).filter(Application.is_deleted == 0)
     if keyword:
-        query = query.filter(Application.name.contains(keyword) | Application.project_name.contains(keyword) | Application.project_owner.contains(keyword) | Application.project_group.contains(keyword))
+        query = query.filter(or_(
+            Application.name.contains(keyword),
+            Application.project_name.contains(keyword),
+            Application.project_owner.contains(keyword),
+            Application.project_group.contains(keyword),
+            Application.database_names.contains(keyword),
+        ))
     if project_group:
         query = query.filter(Application.project_group == project_group)
     total = query.count()
@@ -221,30 +279,54 @@ def create_release_service_template(
 
 
 @router.post("/application-services")
-def create_application_service(data: ApplicationServiceCreate, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+def create_application_service(data: ApplicationServiceCreate, db: Session = Depends(get_db), current_user=Depends(require_system_admin)):
     service_name = data.service_name.strip()
-    if db.query(Application).filter(Application.name == service_name, Application.is_deleted == 0).first():
-        return ApiResponse.error("服务名称已存在")
-    item = Application(create_user=current_user.id, update_user=current_user.id)
-    _apply_service_data(item, data)
-    db.add(item)
-    db.commit()
-    db.refresh(item)
-    return ApiResponse.ok(data=_service_dict(item), msg="应用服务已创建")
+    lock_connection = _acquire_database_mapping_lock(db)
+    if not lock_connection:
+        return ApiResponse.error("数据库归属正在被其他操作更新，请稍后重试")
+    try:
+        if db.query(Application).filter(Application.name == service_name, Application.is_deleted == 0).first():
+            return ApiResponse.error("服务名称已存在")
+        duplicate_message = _duplicate_database_message(db, data.databases)
+        if duplicate_message:
+            return ApiResponse.error(duplicate_message)
+        item = Application(create_user=current_user.id, update_user=current_user.id)
+        _apply_service_data(item, data)
+        db.add(item)
+        db.commit()
+        db.refresh(item)
+        return ApiResponse.ok(data=_service_dict(item), msg="应用服务已创建")
+    except IntegrityError:
+        db.rollback()
+        return ApiResponse.error("服务名称或数据库归属已被其他操作更新，请刷新后重试")
+    finally:
+        _release_database_mapping_lock(lock_connection)
 
 
 @router.put("/application-services/{application_id}")
-def update_application_service(application_id: int, data: ApplicationServiceUpdate, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
-    item = db.query(Application).filter(Application.id == application_id, Application.is_deleted == 0).first()
-    if not item:
-        return ApiResponse.error("应用服务不存在")
-    service_name = data.service_name.strip()
-    if db.query(Application).filter(Application.id != application_id, Application.name == service_name, Application.is_deleted == 0).first():
-        return ApiResponse.error("服务名称已存在")
-    _apply_service_data(item, data)
-    item.update_user = current_user.id
-    db.commit()
-    return ApiResponse.ok(data=_service_dict(item), msg="应用服务已更新")
+def update_application_service(application_id: int, data: ApplicationServiceUpdate, db: Session = Depends(get_db), current_user=Depends(require_system_admin)):
+    lock_connection = _acquire_database_mapping_lock(db)
+    if not lock_connection:
+        return ApiResponse.error("数据库归属正在被其他操作更新，请稍后重试")
+    try:
+        item = db.query(Application).filter(Application.id == application_id, Application.is_deleted == 0).first()
+        if not item:
+            return ApiResponse.error("应用服务不存在")
+        service_name = data.service_name.strip()
+        if db.query(Application).filter(Application.id != application_id, Application.name == service_name, Application.is_deleted == 0).first():
+            return ApiResponse.error("服务名称已存在")
+        duplicate_message = _duplicate_database_message(db, data.databases, excluded_id=application_id)
+        if duplicate_message:
+            return ApiResponse.error(duplicate_message)
+        _apply_service_data(item, data)
+        item.update_user = current_user.id
+        db.commit()
+        return ApiResponse.ok(data=_service_dict(item), msg="应用服务已更新")
+    except IntegrityError:
+        db.rollback()
+        return ApiResponse.error("服务名称或数据库归属已被其他操作更新，请刷新后重试")
+    finally:
+        _release_database_mapping_lock(lock_connection)
 
 
 @router.delete("/application-services/{application_id}")
