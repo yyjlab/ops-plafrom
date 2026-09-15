@@ -79,10 +79,8 @@ class Settings(BaseSettings):
     huawei_lts_project_id: str = ""
     huawei_lts_region: str = "cn-south-1"
     huawei_lts_log_group_name: str = "recovery-cce-pro-log"
-    huawei_lts_log_stream_name: str = "long-query-pro"
-    huawei_lts_log_stream_names: str = ""
+    huawei_lts_log_stream_names: str = "long-query-pro,long-query-mall-pro"
     huawei_lts_log_group_id: str = ""
-    huawei_lts_log_stream_id: str = ""
     huawei_lts_page_size: int = 5000
     huawei_lts_timeout_seconds: int = 30
     slow_query_retention_days: int = 30

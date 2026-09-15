@@ -153,14 +153,13 @@ def parse_lts_log(log: Any, source_stream_id: str = "") -> dict[str, Any] | None
     fingerprint_source = "\x1f".join((fingerprint_scope, database_name, normalized))
     fingerprint = hashlib.sha256(fingerprint_source.encode("utf-8")).hexdigest()
     content_hash = hashlib.sha256(str(content or "").encode("utf-8")).hexdigest()
-    legacy_source_key = hashlib.sha256(f"{line_num}\x1f{content_hash}".encode("utf-8")).hexdigest()
+    source_scope = source_stream_id or "unknown-stream"
     source_key = hashlib.sha256(
-        f"{source_stream_id}\x1f{line_num}\x1f{content_hash}".encode("utf-8")
-    ).hexdigest() if source_stream_id else legacy_source_key
+        f"{source_scope}\x1f{line_num}\x1f{content_hash}".encode("utf-8")
+    ).hexdigest()
     operation_type = str(payload.get("operate_type") or normalized.split(" ", 1)[0]).upper()[:20]
     return {
         "source_key": source_key,
-        "legacy_source_key": legacy_source_key,
         "source_line_num": line_num[:64],
         "fingerprint": fingerprint,
         "instance_id": instance_id,
@@ -240,15 +239,12 @@ class HuaweiLtsSlowQueryGateway:
 
     @staticmethod
     def _stream_names() -> list[str]:
-        configured = settings.huawei_lts_log_stream_names or settings.huawei_lts_log_stream_name
-        return list(dict.fromkeys(name.strip() for name in configured.split(",") if name.strip()))
+        return list(dict.fromkeys(
+            name.strip() for name in settings.huawei_lts_log_stream_names.split(",") if name.strip()
+        ))
 
     def _resolve_streams(self, client: Any) -> list[tuple[str, str, str]]:
         stream_names = self._stream_names()
-        if len(stream_names) == 1 and settings.huawei_lts_log_group_id and settings.huawei_lts_log_stream_id:
-            return [(stream_names[0], settings.huawei_lts_log_group_id, settings.huawei_lts_log_stream_id)]
-        if len(stream_names) > 1 and settings.huawei_lts_log_stream_id:
-            logger.warning("Multiple LTS slow-query streams configured; resolving stream IDs by name")
         from huaweicloudsdklts.v2 import ListLogGroupsRequest, ListLogStreamRequest
 
         group_id = settings.huawei_lts_log_group_id
@@ -532,15 +528,12 @@ class SlowQuerySyncService:
             run = db.query(SlowQuerySyncRun).filter(SlowQuerySyncRun.id == run_id).first()
             if not run or run.status != "running":
                 raise RuntimeError(f"慢 SQL 同步记录状态异常：{run_id}")
-            source_keys = {item["source_key"] for item in parsed}
-            source_keys.update(item["legacy_source_key"] for item in parsed if item.get("legacy_source_key"))
-            existing_keys = self._existing_source_keys(db, list(source_keys))
+            existing_keys = self._existing_source_keys(db, list({item["source_key"] for item in parsed}))
             seen_keys: set[str] = set(existing_keys)
             duplicate = 0
             pending: list[dict[str, Any]] = []
             for item in parsed:
-                legacy_source_key = item.get("legacy_source_key", "")
-                if item["source_key"] in seen_keys or legacy_source_key in existing_keys:
+                if item["source_key"] in seen_keys:
                     duplicate += 1
                     continue
                 seen_keys.add(item["source_key"])
@@ -671,14 +664,9 @@ class SlowQuerySyncService:
                 parsed: list[dict[str, Any]] = []
                 skipped = 0
                 source_stream_id = getattr(page, "source_stream_id", "")
-                source_stream_name = getattr(page, "stream_name", "")
                 for log in page:
                     event = parse_lts_log(log, source_stream_id)
                     if event:
-                        # Older rows from the original pro stream use the legacy key.
-                        # Keep checking it during the retention window to avoid a one-time replay.
-                        if source_stream_name != settings.huawei_lts_log_stream_name:
-                            event.pop("legacy_source_key", None)
                         parsed.append(event)
                     else:
                         skipped += 1

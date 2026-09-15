@@ -119,7 +119,6 @@ class SlowQueryLogParsingSpec(unittest.TestCase):
         second = parse_lts_log(self._log(), "group/mall-stream")
 
         self.assertNotEqual(first["source_key"], second["source_key"])
-        self.assertEqual(first["legacy_source_key"], second["legacy_source_key"])
 
 
 class SlowQueryWindowSpec(unittest.TestCase):
@@ -137,16 +136,10 @@ class SlowQueryWindowSpec(unittest.TestCase):
 
 
 class HuaweiLtsPaginationSpec(unittest.TestCase):
-    def test_multi_stream_config_deduplicates_names_and_keeps_single_stream_fallback(self):
+    def test_multi_stream_config_deduplicates_names(self):
         gateway = HuaweiLtsSlowQueryGateway()
-        with patch("app.services.slow_query_service.settings.huawei_lts_log_stream_names", "long-query-pro, long-query-mall-pro,long-query-pro"), patch(
-            "app.services.slow_query_service.settings.huawei_lts_log_stream_name", "legacy-stream"
-        ):
+        with patch("app.services.slow_query_service.settings.huawei_lts_log_stream_names", "long-query-pro, long-query-mall-pro,long-query-pro"):
             self.assertEqual(gateway._stream_names(), ["long-query-pro", "long-query-mall-pro"])
-        with patch("app.services.slow_query_service.settings.huawei_lts_log_stream_names", ""), patch(
-            "app.services.slow_query_service.settings.huawei_lts_log_stream_name", "legacy-stream"
-        ):
-            self.assertEqual(gateway._stream_names(), ["legacy-stream"])
 
     def test_pages_forward_from_last_line_number(self):
         responses = [
@@ -348,7 +341,6 @@ class SlowQuerySyncTransactionSpec(unittest.TestCase):
         log = self._logs(1)[0]
         pro_event = parse_lts_log(log, "group/pro-id")
         mall_event = parse_lts_log(log, "group/mall-id")
-        mall_event.pop("legacy_source_key")
         service = SlowQuerySyncService(gateway=SimpleNamespace())
 
         with patch("app.services.slow_query_service.SessionLocal", self.Session):
@@ -357,23 +349,6 @@ class SlowQuerySyncTransactionSpec(unittest.TestCase):
         self.assertEqual((inserted, duplicates), (2, 0))
         with self.Session() as db:
             self.assertEqual(db.query(SlowQueryEvent).count(), 2)
-
-    def test_legacy_pro_stream_key_prevents_one_time_replay_after_upgrade(self):
-        now = datetime(2026, 9, 14, 11, 20)
-        run_id = self._create_run(now)
-        log = self._logs(1)[0]
-        legacy_event = parse_lts_log(log)
-        upgraded_event = parse_lts_log(log, "group/pro-id")
-        service = SlowQuerySyncService(gateway=SimpleNamespace())
-
-        with patch("app.services.slow_query_service.SessionLocal", self.Session):
-            first_inserted, first_duplicates = service._persist_batch(run_id, [legacy_event])
-            inserted, duplicates = service._persist_batch(run_id, [upgraded_event])
-
-        self.assertEqual((first_inserted, first_duplicates), (1, 0))
-        self.assertEqual((inserted, duplicates), (0, 1))
-        with self.Session() as db:
-            self.assertEqual(db.query(SlowQueryEvent).count(), 1)
 
     def test_retry_after_batch_failure_keeps_progress_and_deduplicates(self):
         now = datetime(2026, 9, 14, 11, 20)
