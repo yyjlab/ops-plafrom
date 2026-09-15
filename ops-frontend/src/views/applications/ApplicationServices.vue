@@ -6,9 +6,10 @@
     </div>
     <div class="page-toolbar">
       <el-select v-model="query.project_group" clearable filterable placeholder="项目组" @change="search">
+        <el-option label="全部项目组" value="" />
         <el-option v-for="group in projectGroups" :key="group" :label="group" :value="group" />
       </el-select>
-      <el-input v-model="query.keyword" clearable placeholder="服务、项目、负责人或数据库" @keyup.enter.native="search" />
+      <el-input v-model="query.keyword" clearable placeholder="服务、项目、负责人或数据库" @clear="search" @keyup.enter.native="search" />
       <el-button type="primary" icon="el-icon-search" @click="search">查询</el-button>
     </div>
     <el-table v-loading="loading" :data="items" row-key="id" class="data-table" empty-text="暂无应用服务数据">

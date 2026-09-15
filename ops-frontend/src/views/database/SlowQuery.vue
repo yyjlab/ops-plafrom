@@ -52,24 +52,29 @@
         <el-radio-button label="year">本年度</el-radio-button>
       </el-radio-group>
       <el-select v-model="query.database_name" clearable filterable placeholder="全部数据库" size="small" @change="search">
+        <el-option label="全部数据库" value="" />
         <el-option v-for="item in filterOptions.databases" :key="item" :label="item" :value="item" />
       </el-select>
       <el-select v-if="activeView === 'issues'" v-model="query.project_group" clearable filterable placeholder="全部项目组" size="small" @change="search">
+        <el-option label="全部项目组" value="" />
         <el-option v-for="item in filterOptions.project_groups" :key="item" :label="item" :value="item" />
       </el-select>
       <el-select v-if="activeView === 'governance'" v-model="governanceProjectGroup" clearable filterable placeholder="全部项目组" size="small" @change="resetGovernancePage">
+        <el-option label="全部项目组" value="" />
         <el-option v-for="item in filterOptions.project_groups" :key="item" :label="item" :value="item" />
       </el-select>
       <el-select v-if="activeView === 'issues'" v-model="query.status" clearable placeholder="全部治理状态" size="small" @change="search">
+        <el-option label="全部治理状态" value="" />
         <el-option label="待认领" value="pending" />
         <el-option label="治理中" value="processing" />
         <el-option label="已解决" value="resolved" />
         <el-option label="已忽略" value="ignored" />
       </el-select>
       <el-select v-else v-model="governanceOwner" clearable filterable placeholder="全部负责人" size="small" @change="resetGovernancePage">
+        <el-option label="全部负责人" value="" />
         <el-option v-for="item in filterOptions.owners" :key="item" :label="item" :value="item" />
       </el-select>
-      <el-input v-model.trim="query.keyword" clearable :placeholder="activeView === 'governance' ? '搜索 SQL、数据库或项目组' : '搜索 SQL、数据库、项目组或负责人'" size="small" @keyup.enter.native="search" />
+      <el-input v-model.trim="query.keyword" clearable :placeholder="activeView === 'governance' ? '搜索 SQL、数据库或项目组' : '搜索 SQL、数据库、项目组或负责人'" size="small" @clear="search" @keyup.enter.native="search" />
       <div class="filter-actions">
         <el-button v-if="activeView === 'governance'" icon="el-icon-user" size="small" :disabled="!currentOwner" @click="showMine">只看我的</el-button>
         <el-button type="primary" icon="el-icon-search" size="small" @click="search">查询</el-button>
@@ -152,23 +157,31 @@
           <div v-for="row in distributionRows" :key="distributionDimension === 'group' ? row.project_group : row.owner" class="distribution-row">
             <div class="distribution-name">
               <strong>{{ distributionDimension === 'group' ? row.project_group : row.owner }}</strong>
-              <span>涉及 {{ row.total }} 类 SQL</span>
+              <button v-if="canDrillDownGroup(row)" class="distribution-drilldown" type="button" @click="openGroupDetails(row)">
+                涉及 {{ row.total }} 类 SQL · 查看明细
+              </button>
+              <span v-else>涉及 {{ row.total }} 类 SQL</span>
             </div>
-            <div class="distribution-metric"><span>待认领</span><strong>{{ row.pending }}</strong></div>
-            <div class="distribution-metric"><span>治理中</span><strong>{{ row.processing }}</strong></div>
-            <div class="distribution-metric"><span>已解决</span><strong>{{ row.resolved }}</strong></div>
-            <div class="distribution-metric"><span>已忽略</span><strong>{{ row.ignored }}</strong></div>
+            <div class="distribution-metric"><span>待认领</span><button v-if="canDrillDownGroup(row, 'pending')" class="distribution-metric-action" type="button" @click="openGroupDetails(row, 'pending')">{{ row.pending }}</button><strong v-else>{{ row.pending }}</strong></div>
+            <div class="distribution-metric"><span>治理中</span><button v-if="canDrillDownGroup(row, 'processing')" class="distribution-metric-action" type="button" @click="openGroupDetails(row, 'processing')">{{ row.processing }}</button><strong v-else>{{ row.processing }}</strong></div>
+            <div class="distribution-metric"><span>已解决</span><button v-if="canDrillDownGroup(row, 'resolved')" class="distribution-metric-action" type="button" @click="openGroupDetails(row, 'resolved')">{{ row.resolved }}</button><strong v-else>{{ row.resolved }}</strong></div>
+            <div class="distribution-metric"><span>已忽略</span><button v-if="canDrillDownGroup(row, 'ignored')" class="distribution-metric-action" type="button" @click="openGroupDetails(row, 'ignored')">{{ row.ignored }}</button><strong v-else>{{ row.ignored }}</strong></div>
             <div class="distribution-metric duration"><span>慢 SQL 累计耗时</span><strong>{{ formatDuration(row.total_query_time) }}</strong></div>
           </div>
           <div v-if="!loading && !distributionRows.length" class="empty-mobile">暂无治理数据</div>
         </div>
         <div v-loading="loading" class="mobile-list">
           <div v-for="row in distributionRows" :key="distributionDimension === 'group' ? row.project_group : row.owner" class="sql-card">
-            <div class="sql-card-head"><strong>{{ distributionDimension === 'group' ? row.project_group : row.owner }}</strong><span>涉及 {{ row.total }} 类 SQL</span></div>
+            <div class="sql-card-head">
+              <strong>{{ distributionDimension === 'group' ? row.project_group : row.owner }}</strong>
+              <button v-if="canDrillDownGroup(row)" class="distribution-drilldown" type="button" @click="openGroupDetails(row)">查看明细</button>
+              <span v-else>涉及 {{ row.total }} 类 SQL</span>
+            </div>
             <div class="mobile-metrics distribution-metrics">
-              <span><small>待认领</small>{{ row.pending }}</span>
-              <span><small>治理中</small>{{ row.processing }}</span>
-              <span><small>已解决 / 忽略</small>{{ row.resolved }} / {{ row.ignored }}</span>
+              <span><small>待认领</small><button v-if="canDrillDownGroup(row, 'pending')" class="distribution-metric-action" type="button" @click="openGroupDetails(row, 'pending')">{{ row.pending }}</button><template v-else>{{ row.pending }}</template></span>
+              <span><small>治理中</small><button v-if="canDrillDownGroup(row, 'processing')" class="distribution-metric-action" type="button" @click="openGroupDetails(row, 'processing')">{{ row.processing }}</button><template v-else>{{ row.processing }}</template></span>
+              <span><small>已解决</small><button v-if="canDrillDownGroup(row, 'resolved')" class="distribution-metric-action" type="button" @click="openGroupDetails(row, 'resolved')">{{ row.resolved }}</button><template v-else>{{ row.resolved }}</template></span>
+              <span><small>已忽略</small><button v-if="canDrillDownGroup(row, 'ignored')" class="distribution-metric-action" type="button" @click="openGroupDetails(row, 'ignored')">{{ row.ignored }}</button><template v-else>{{ row.ignored }}</template></span>
               <span><small>累计耗时</small>{{ formatDuration(row.total_query_time) }}</span>
             </div>
           </div>
@@ -493,6 +506,24 @@ export default {
       this.governanceOwner = this.currentOwner
       this.resetGovernancePage()
     },
+    canDrillDownGroup(row, status = '') {
+      const count = status ? row[status] : row.total
+      return this.distributionDimension === 'group' && count > 0 && row.project_group !== '未分配项目组'
+    },
+    openGroupDetails(row, status = '') {
+      if (!this.canDrillDownGroup(row, status)) return
+      this.query.days = 30
+      this.query.page = 1
+      this.query.project_group = row.project_group
+      this.query.status = status
+      this.query.active_days_min = 0
+      this.query.rank_by = 'total_time'
+      this.query.sort_order = 'desc'
+      this.activeView = 'issues'
+      this.loadAll().then(() => {
+        this.$nextTick(() => this.$refs.rankingSection && this.$refs.rankingSection.scrollIntoView({ behavior: 'smooth', block: 'start' }))
+      })
+    },
     applySummaryAction(action) {
       if (action !== 'recurring') return
       this.query.page = 1
@@ -727,6 +758,12 @@ export default {
 .distribution-name { border-right: 1px solid #eef1f5; display: flex; flex-direction: column; gap: 5px; padding: 12px 14px; }
 .distribution-name strong, .distribution-metric strong { color: #33415c; font-size: 14px; font-weight: 500; }
 .distribution-name span, .distribution-metric span { color: #8492a6; font-size: 12px; }
+.distribution-drilldown { align-self: flex-start; background: none; border: 0; color: #2574c7; cursor: pointer; font: inherit; font-size: 12px; padding: 0; text-align: left; }
+.distribution-drilldown:hover, .distribution-drilldown:focus { color: #409eff; outline: 0; text-decoration: underline; }
+.distribution-drilldown:focus-visible { box-shadow: 0 0 0 2px #409eff; }
+.distribution-metric-action { background: none; border: 0; color: #2574c7; cursor: pointer; font: inherit; font-size: 14px; font-weight: 500; padding: 0; text-align: left; }
+.distribution-metric-action:hover, .distribution-metric-action:focus { color: #409eff; outline: 0; text-decoration: underline; }
+.distribution-metric-action:focus-visible { box-shadow: 0 0 0 2px #409eff; }
 .distribution-metric { align-items: flex-start; border-right: 1px solid #eef1f5; display: flex; flex-direction: column; gap: 5px; padding: 12px 14px; }
 .distribution-metric.duration { border-right: 0; }
 .mobile-list { display: none; }
