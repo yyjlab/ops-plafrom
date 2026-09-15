@@ -72,6 +72,22 @@ class Settings(BaseSettings):
     huawei_ecs_page_size: int = 200
     huawei_idle_sync_enabled: bool = True
     huawei_idle_threshold_percent: float = 30
+
+    # Huawei Cloud LTS slow-query collection. LTS reuses the ECS AK/SK and
+    # resolves group/stream IDs by name unless IDs are supplied explicitly.
+    huawei_lts_slow_query_enabled: bool = False
+    huawei_lts_project_id: str = ""
+    huawei_lts_region: str = "cn-south-1"
+    huawei_lts_log_group_name: str = "recovery-cce-pro-log"
+    huawei_lts_log_stream_name: str = "long-query-pro"
+    huawei_lts_log_stream_names: str = ""
+    huawei_lts_log_group_id: str = ""
+    huawei_lts_log_stream_id: str = ""
+    huawei_lts_page_size: int = 5000
+    huawei_lts_timeout_seconds: int = 30
+    slow_query_retention_days: int = 30
+    slow_query_manual_sync_minutes: int = 180
+    slow_query_db_batch_size: int = 500
     operation_log_retention_days: int = 31
     operation_log_cleanup_enabled: bool = True
 
@@ -99,6 +115,27 @@ class Settings(BaseSettings):
             return value
         path = Path(value).expanduser()
         return str(path if path.is_absolute() else _BACKEND_ROOT / path)
+
+    @field_validator("slow_query_retention_days")
+    @classmethod
+    def validate_slow_query_retention(cls, value: int) -> int:
+        if not 1 <= value <= 365:
+            raise ValueError("SLOW_QUERY_RETENTION_DAYS 必须在 1 到 365 之间")
+        return value
+
+    @field_validator("slow_query_manual_sync_minutes")
+    @classmethod
+    def validate_slow_query_manual_window(cls, value: int) -> int:
+        if not 5 <= value <= 1440:
+            raise ValueError("SLOW_QUERY_MANUAL_SYNC_MINUTES 必须在 5 到 1440 之间")
+        return value
+
+    @field_validator("slow_query_db_batch_size")
+    @classmethod
+    def validate_slow_query_db_batch_size(cls, value: int) -> int:
+        if not 100 <= value <= 5000:
+            raise ValueError("SLOW_QUERY_DB_BATCH_SIZE 必须在 100 到 5000 之间")
+        return value
 
     @property
     def db_url(self) -> str:

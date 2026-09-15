@@ -1,0 +1,1316 @@
+"""Huawei LTS slow-query collection, normalization and local reporting."""
+
+from __future__ import annotations
+
+from datetime import datetime, time, timedelta, timezone
+import hashlib
+import json
+import logging
+import re
+import threading
+from typing import Any, Iterable, TypeVar
+
+import sqlparse
+from sqlparse import tokens as sql_tokens
+from sqlparse.sql import Function
+from sqlalchemy import func, or_, select
+
+from app.core.config import settings
+from app.core.timezone import BEIJING_TZ, beijing_now, format_datetime
+from app.db.session import SessionLocal
+from app.models.application import Application
+from app.models.slow_query import SlowQueryEvent, SlowQueryFingerprint, SlowQueryGovernanceHistory, SlowQuerySyncRun
+
+logger = logging.getLogger(__name__)
+_sync_lock = threading.Lock()
+_T = TypeVar("_T")
+
+
+def _as_dict(value: Any) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return value
+    if hasattr(value, "to_dict"):
+        return value.to_dict()
+    return {}
+
+
+def _number(value: Any, default: float = 0) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _integer(value: Any, default: int = 0) -> int:
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return default
+
+
+def _normalized_token_value(token: Any) -> str:
+    token_type = getattr(token, "ttype", None)
+    if token_type in sql_tokens.Comment:
+        return ""
+    if token_type in sql_tokens.Literal.String or token_type in sql_tokens.Literal.Number:
+        return "?"
+    if isinstance(token, Function):
+        value = "".join(_normalized_token_value(child) for child in token.tokens)
+        name = token.get_name() or ""
+        return re.sub(rf"^\s*{re.escape(name)}", name.upper(), value, count=1, flags=re.IGNORECASE)
+    if getattr(token, "is_group", False):
+        return "".join(_normalized_token_value(child) for child in token.tokens)
+    return token.value
+
+
+def normalize_sql(sql: str) -> str:
+    """Return a stable SQL template without literal values or comments."""
+    source = str(sql or "").strip()
+    if not source:
+        return ""
+    statements = sqlparse.parse(source)
+    if not statements:
+        return ""
+    normalized = " ".join(_normalized_token_value(statement) for statement in statements)
+    normalized = sqlparse.format(
+        normalized,
+        keyword_case="upper",
+        strip_comments=True,
+        reindent=False,
+        use_space_around_operators=True,
+    )
+    normalized = re.sub(r"\s+", " ", normalized).strip().rstrip(";")
+    normalized = re.sub(r"\bIN\s*\(\s*\?(?:\s*,\s*\?)+\s*\)", "IN (?)", normalized, flags=re.IGNORECASE)
+    return normalized[:65535]
+
+
+def _payload_from_content(content: Any) -> dict[str, Any]:
+    value = content
+    for _ in range(3):
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except (TypeError, ValueError):
+                return {}
+        if not isinstance(value, dict):
+            return {}
+        if value.get("command_text"):
+            return value
+        nested = value.get("content") or value.get("message")
+        if nested is None:
+            return value
+        value = nested
+    return value if isinstance(value, dict) else {}
+
+
+def _event_time(value: Any, line_num: str = "") -> datetime | None:
+    if value not in (None, ""):
+        try:
+            if isinstance(value, (int, float)) or str(value).isdigit():
+                numeric = float(value)
+                if numeric > 10**14:
+                    numeric /= 10**9
+                elif numeric > 10**11:
+                    numeric /= 1000
+                parsed = datetime.fromtimestamp(numeric, timezone.utc)
+            else:
+                text = str(value).strip().replace("Z", "+00:00")
+                parsed = datetime.fromisoformat(text)
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed.astimezone(BEIJING_TZ).replace(tzinfo=None)
+        except (ValueError, OSError, OverflowError):
+            pass
+    if line_num and line_num.isdigit():
+        try:
+            parsed = datetime.fromtimestamp(int(line_num) / 10**9, timezone.utc)
+            return parsed.astimezone(BEIJING_TZ).replace(tzinfo=None)
+        except (ValueError, OSError, OverflowError):
+            return None
+    return None
+
+
+def parse_lts_log(log: Any, source_stream_id: str = "") -> dict[str, Any] | None:
+    item = _as_dict(log)
+    content = item.get("content")
+    payload = _payload_from_content(content)
+    sql = str(payload.get("command_text") or "").strip()
+    normalized = normalize_sql(sql)
+    if not normalized:
+        return None
+
+    line_num = str(item.get("line_num") or "")
+    occurred_at = _event_time(payload.get("start_time"), line_num)
+    if not occurred_at:
+        return None
+
+    instance_id = str(payload.get("instance_id") or "")[:128]
+    host = str(payload.get("host") or "")[:128]
+    database_name = str(payload.get("database") or "")[:128]
+    # Some LTS records omit instance_id. Keep hosts isolated instead of
+    # accidentally merging identical SQL from unrelated database instances.
+    fingerprint_scope = instance_id or host
+    fingerprint_source = "\x1f".join((fingerprint_scope, database_name, normalized))
+    fingerprint = hashlib.sha256(fingerprint_source.encode("utf-8")).hexdigest()
+    content_hash = hashlib.sha256(str(content or "").encode("utf-8")).hexdigest()
+    legacy_source_key = hashlib.sha256(f"{line_num}\x1f{content_hash}".encode("utf-8")).hexdigest()
+    source_key = hashlib.sha256(
+        f"{source_stream_id}\x1f{line_num}\x1f{content_hash}".encode("utf-8")
+    ).hexdigest() if source_stream_id else legacy_source_key
+    operation_type = str(payload.get("operate_type") or normalized.split(" ", 1)[0]).upper()[:20]
+    return {
+        "source_key": source_key,
+        "legacy_source_key": legacy_source_key,
+        "source_line_num": line_num[:64],
+        "fingerprint": fingerprint,
+        "instance_id": instance_id,
+        "host": host,
+        "database_name": database_name,
+        "db_user": str(payload.get("user") or "")[:128],
+        "operation_type": operation_type,
+        "normalized_sql": normalized,
+        "occurred_at": occurred_at,
+        "query_time": max(0, _number(payload.get("query_time"))),
+        "lock_time": max(0, _number(payload.get("lock_time"))),
+        "rows_examined": max(0, _integer(payload.get("rows_examined"))),
+        "rows_sent": max(0, _integer(payload.get("rows_sent"))),
+        "killed": 1 if _integer(payload.get("killed")) else 0,
+    }
+
+
+def previous_beijing_day(now: datetime | None = None) -> tuple[datetime, datetime]:
+    current = now or beijing_now()
+    end = datetime.combine(current.date(), time.min)
+    return end - timedelta(days=1), end
+
+
+def _chunks(values: list[_T], size: int) -> Iterable[list[_T]]:
+    for index in range(0, len(values), size):
+        yield values[index:index + size]
+
+
+class LtsLogPage(list[Any]):
+    """A log page that retains its LTS source without changing list consumers."""
+
+    def __init__(self, logs: list[Any], stream_name: str, source_stream_id: str) -> None:
+        super().__init__(logs)
+        self.stream_name = stream_name
+        self.source_stream_id = source_stream_id
+
+
+class HuaweiLtsSlowQueryGateway:
+    def __init__(self) -> None:
+        self.project_id = settings.huawei_lts_project_id.strip() or self._default_project_id()
+
+    @staticmethod
+    def _default_project_id() -> str:
+        return next((item.strip() for item in settings.huawei_ecs_project_ids.split(",") if item.strip()), "")
+
+    def validate_settings(self) -> None:
+        if not settings.huawei_ecs_ak or not settings.huawei_ecs_sk:
+            raise ValueError("未配置 HUAWEI_ECS_AK 或 HUAWEI_ECS_SK")
+        if not self.project_id:
+            raise ValueError("未配置 HUAWEI_LTS_PROJECT_ID，且 HUAWEI_ECS_PROJECT_IDS 为空")
+        if not settings.huawei_lts_log_group_name or not self._stream_names():
+            raise ValueError("未配置华为云 LTS 日志组或日志流名称")
+        if not 1 <= settings.huawei_lts_page_size <= 5000:
+            raise ValueError("HUAWEI_LTS_PAGE_SIZE 必须在 1 到 5000 之间")
+
+    def _sdk(self) -> tuple[Any, Any]:
+        try:
+            from huaweicloudsdkcore.auth.credentials import BasicCredentials
+            from huaweicloudsdkcore.http.http_config import HttpConfig
+            from huaweicloudsdklts.v2 import LtsClient
+            from huaweicloudsdklts.v2.region.lts_region import LtsRegion
+        except ImportError as exc:
+            raise RuntimeError("缺少华为云 LTS SDK，请执行 pip install -r requirements.txt") from exc
+
+        config = HttpConfig.get_default_config()
+        config.timeout = (settings.huawei_lts_timeout_seconds, settings.huawei_lts_timeout_seconds)
+        config.retry_times = 0
+        credentials = BasicCredentials(settings.huawei_ecs_ak, settings.huawei_ecs_sk, self.project_id)
+        client = (
+            LtsClient.new_builder()
+            .with_credentials(credentials)
+            .with_region(LtsRegion.value_of(settings.huawei_lts_region))
+            .with_http_config(config)
+            .build()
+        )
+        return client, credentials
+
+    @staticmethod
+    def _stream_names() -> list[str]:
+        configured = settings.huawei_lts_log_stream_names or settings.huawei_lts_log_stream_name
+        return list(dict.fromkeys(name.strip() for name in configured.split(",") if name.strip()))
+
+    def _resolve_streams(self, client: Any) -> list[tuple[str, str, str]]:
+        stream_names = self._stream_names()
+        if len(stream_names) == 1 and settings.huawei_lts_log_group_id and settings.huawei_lts_log_stream_id:
+            return [(stream_names[0], settings.huawei_lts_log_group_id, settings.huawei_lts_log_stream_id)]
+        if len(stream_names) > 1 and settings.huawei_lts_log_stream_id:
+            logger.warning("Multiple LTS slow-query streams configured; resolving stream IDs by name")
+        from huaweicloudsdklts.v2 import ListLogGroupsRequest, ListLogStreamRequest
+
+        group_id = settings.huawei_lts_log_group_id
+        if not group_id:
+            groups = client.list_log_groups(ListLogGroupsRequest()).log_groups or []
+            group = next((item for item in groups if item.log_group_name == settings.huawei_lts_log_group_name), None)
+            if not group:
+                raise RuntimeError(f"LTS 日志组不存在：{settings.huawei_lts_log_group_name}")
+            group_id = group.log_group_id
+        stream_request = ListLogStreamRequest(log_group_id=group_id)
+        streams = client.list_log_stream(stream_request).log_streams or []
+        resolved = []
+        for stream_name in stream_names:
+            stream = next((item for item in streams if item.log_stream_name == stream_name), None)
+            if not stream:
+                raise RuntimeError(f"LTS 日志流不存在：{stream_name}")
+            resolved.append((stream_name, group_id, stream.log_stream_id))
+        return resolved
+
+    def iter_log_pages(self, window_start: datetime, window_end: datetime) -> Iterable[list[Any]]:
+        self.validate_settings()
+        from huaweicloudsdklts.v2 import ListLogsRequest, QueryLtsLogParams
+
+        client, _ = self._sdk()
+        start_ms = int(window_start.replace(tzinfo=BEIJING_TZ).astimezone(timezone.utc).timestamp() * 1000)
+        end_ms = int(window_end.replace(tzinfo=BEIJING_TZ).astimezone(timezone.utc).timestamp() * 1000) - 1
+        for stream_name, group_id, stream_id in self._resolve_streams(client):
+            total = 0
+            cursor = ""
+            seen_cursors: set[str] = set()
+            for page_number in range(1, 1001):
+                body = QueryLtsLogParams(
+                    start_time=str(start_ms),
+                    end_time=str(end_ms),
+                    limit=settings.huawei_lts_page_size,
+                    is_desc=True,
+                    search_type="forwards" if cursor else "init",
+                    line_num=cursor or None,
+                    highlight=False,
+                    is_count=False,
+                )
+                request = ListLogsRequest(log_group_id=group_id, log_stream_id=stream_id, body=body)
+                response = client.list_logs(request)
+                page = list(response.logs or [])
+                total += len(page)
+                logger.info(
+                    "Huawei LTS slow-query page fetched: stream=%s page=%s page_count=%s total=%s",
+                    stream_name, page_number, len(page), total,
+                )
+                complete = not page or len(page) < settings.huawei_lts_page_size or bool(
+                    getattr(response, "is_query_complete", False)
+                )
+                next_cursor = ""
+                if page and not complete:
+                    next_cursor = str(
+                        getattr(page[-1], "line_num", "") or _as_dict(page[-1]).get("line_num") or ""
+                    )
+                    if not next_cursor or next_cursor in seen_cursors:
+                        raise RuntimeError(f"LTS 日志流 {stream_name} 分页游标未推进，已停止同步以避免无限请求")
+                yield LtsLogPage(page, stream_name, f"{group_id}/{stream_id}")
+                if complete:
+                    break
+                seen_cursors.add(next_cursor)
+                cursor = next_cursor
+            else:
+                raise RuntimeError(f"LTS 日志流 {stream_name} 同步超过 1000 页安全上限")
+
+    def list_logs(self, window_start: datetime, window_end: datetime) -> list[Any]:
+        """Compatibility helper for callers that explicitly need all logs."""
+        logs: list[Any] = []
+        for page in self.iter_log_pages(window_start, window_end):
+            logs.extend(page)
+        return logs
+
+
+class SlowQuerySyncService:
+    def __init__(self, gateway: HuaweiLtsSlowQueryGateway | None = None) -> None:
+        self.gateway = gateway or HuaweiLtsSlowQueryGateway()
+
+    def validate_settings(self) -> None:
+        self.gateway.validate_settings()
+
+    @staticmethod
+    def recover_interrupted_runs() -> int:
+        """Mark process-local jobs interrupted by a previous backend shutdown."""
+        db = SessionLocal()
+        try:
+            now = beijing_now()
+            runs = db.query(SlowQuerySyncRun).filter(SlowQuerySyncRun.status == "running").all()
+            for run in runs:
+                run.status = "failed"
+                run.finished_at = now
+                run.error_message = "后端进程中断，同步结果未知；可手动补拉原时间窗口"
+            db.commit()
+            return len(runs)
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    def _create_run(self, trigger_type: str, window_start: datetime, window_end: datetime, user_id: int | None, username: str) -> int:
+        db = SessionLocal()
+        try:
+            run = SlowQuerySyncRun(
+                trigger_type=trigger_type,
+                status="running",
+                window_start=window_start,
+                window_end=window_end,
+                started_at=beijing_now(),
+                create_user=user_id,
+                update_user=user_id,
+                created_by_name=username,
+            )
+            db.add(run)
+            db.commit()
+            db.refresh(run)
+            return run.id
+        finally:
+            db.close()
+
+    def start_manual(self, user_id: int, username: str) -> int:
+        self.validate_settings()
+        if not _sync_lock.acquire(blocking=False):
+            raise RuntimeError("慢 SQL 同步正在执行，请稍后再试")
+        now = beijing_now()
+        minutes = settings.slow_query_manual_sync_minutes
+        run_id = 0
+        try:
+            run_id = self._create_run("manual", now - timedelta(minutes=minutes), now, user_id, username)
+            thread = threading.Thread(
+                target=self._execute,
+                args=(run_id,),
+                kwargs={"lock_already_held": True},
+                name=f"slow-query-sync-{run_id}",
+                daemon=True,
+            )
+            thread.start()
+            return run_id
+        except Exception:
+            _sync_lock.release()
+            raise
+
+    def sync_previous_day(self) -> int:
+        self.validate_settings()
+        if not _sync_lock.acquire(blocking=False):
+            raise RuntimeError("慢 SQL 同步正在执行，请跳过本次定时任务")
+        try:
+            window_start, window_end = previous_beijing_day()
+            run_id = self._create_run("scheduled", window_start, window_end, None, "scheduler")
+        except Exception:
+            _sync_lock.release()
+            raise
+        self._execute(run_id, lock_already_held=True, raise_errors=True)
+        return run_id
+
+    def _existing_source_keys(self, db: Any, keys: list[str]) -> set[str]:
+        existing: set[str] = set()
+        for batch in _chunks(keys, 500):
+            existing.update(row[0] for row in db.query(SlowQueryEvent.source_key).filter(SlowQueryEvent.source_key.in_(batch)).all())
+        return existing
+
+    def _cleanup(self, db: Any, now: datetime) -> int:
+        cutoff = now - timedelta(days=settings.slow_query_retention_days)
+        deleted = db.query(SlowQueryEvent).filter(SlowQueryEvent.occurred_at < cutoff).delete(synchronize_session=False)
+        db.query(SlowQuerySyncRun).filter(
+            SlowQuerySyncRun.started_at < cutoff,
+            SlowQuerySyncRun.status != "running",
+        ).delete(synchronize_session=False)
+        db.query(SlowQueryFingerprint).filter(
+            ~SlowQueryFingerprint.id.in_(select(SlowQueryEvent.fingerprint_id)),
+            SlowQueryFingerprint.governance_updated_at.is_(None),
+        ).delete(synchronize_session=False)
+        return deleted
+
+    @staticmethod
+    def _finalize_governance_effects(
+        db: Any,
+        covered_until: datetime,
+        now: datetime,
+        current_window: tuple[datetime, datetime] | None = None,
+    ) -> int:
+        histories = db.query(SlowQueryGovernanceHistory).filter(
+            SlowQueryGovernanceHistory.status == "resolved",
+            SlowQueryGovernanceHistory.effect_status == "observing",
+            SlowQueryGovernanceHistory.observation_window_end <= covered_until,
+        ).all()
+        histories = [
+            history for history in histories
+            if SlowQuerySyncService._is_window_fully_covered(
+                db, history.changed_at, history.observation_window_end, current_window
+            )
+        ]
+        if not histories:
+            return 0
+        history_ids = {history.fingerprint_id for history in histories}
+        earliest = min(history.changed_at for history in histories)
+        latest = max(history.observation_window_end for history in histories)
+        events = db.query(
+            SlowQueryEvent.fingerprint_id,
+            SlowQueryEvent.occurred_at,
+            SlowQueryEvent.query_time,
+        ).filter(
+            SlowQueryEvent.fingerprint_id.in_(history_ids),
+            SlowQueryEvent.occurred_at >= earliest,
+            SlowQueryEvent.occurred_at < latest,
+        ).all()
+        grouped: dict[int, list[Any]] = {fingerprint_id: [] for fingerprint_id in history_ids}
+        for event in events:
+            grouped[event.fingerprint_id].append(event)
+        finalized = 0
+        for history in histories:
+            after = [
+                event for event in grouped[history.fingerprint_id]
+                if history.changed_at <= event.occurred_at < history.observation_window_end
+            ]
+            after_event_count = len(after)
+            after_total_query_time = round(sum(float(event.query_time or 0) for event in after), 2)
+            baseline_daily = float(history.baseline_total_query_time or 0) / 7
+            after_daily = after_total_query_time / 7
+            effect_status = "improved" if not after or (baseline_daily > 0 and after_daily <= baseline_daily * 0.5) else "recurring"
+            finalized += db.query(SlowQueryGovernanceHistory).filter(
+                SlowQueryGovernanceHistory.id == history.id,
+                SlowQueryGovernanceHistory.effect_status == "observing",
+            ).update({
+                SlowQueryGovernanceHistory.after_event_count: after_event_count,
+                SlowQueryGovernanceHistory.after_total_query_time: after_total_query_time,
+                SlowQueryGovernanceHistory.effect_status: effect_status,
+                SlowQueryGovernanceHistory.evaluated_at: now,
+            }, synchronize_session=False)
+        return finalized
+
+    @staticmethod
+    def _is_window_fully_covered(
+        db: Any,
+        window_start: datetime,
+        window_end: datetime,
+        current_window: tuple[datetime, datetime] | None = None,
+    ) -> bool:
+        intervals = [
+            (row.window_start, row.window_end)
+            for row in db.query(SlowQuerySyncRun.window_start, SlowQuerySyncRun.window_end).filter(
+                SlowQuerySyncRun.status == "success",
+                SlowQuerySyncRun.window_end > window_start,
+                SlowQuerySyncRun.window_start < window_end,
+            ).all()
+        ]
+        if current_window:
+            intervals.append(current_window)
+        cursor = window_start
+        for start, end in sorted(intervals):
+            if end <= cursor:
+                continue
+            if start > cursor:
+                return False
+            cursor = max(cursor, end)
+            if cursor >= window_end:
+                return True
+        return False
+
+    @staticmethod
+    def _run_window(run_id: int) -> tuple[datetime, datetime, str]:
+        db = SessionLocal()
+        try:
+            run = db.query(SlowQuerySyncRun).filter(SlowQuerySyncRun.id == run_id).first()
+            if not run:
+                raise RuntimeError(f"慢 SQL 同步记录不存在：{run_id}")
+            return run.window_start, run.window_end, run.trigger_type
+        finally:
+            db.close()
+
+    def _persist_batch(
+        self,
+        run_id: int,
+        parsed: list[dict[str, Any]],
+        fetched_increment: int = 0,
+        skipped_increment: int = 0,
+    ) -> tuple[int, int]:
+        db = SessionLocal()
+        try:
+            run = db.query(SlowQuerySyncRun).filter(SlowQuerySyncRun.id == run_id).first()
+            if not run or run.status != "running":
+                raise RuntimeError(f"慢 SQL 同步记录状态异常：{run_id}")
+            source_keys = {item["source_key"] for item in parsed}
+            source_keys.update(item["legacy_source_key"] for item in parsed if item.get("legacy_source_key"))
+            existing_keys = self._existing_source_keys(db, list(source_keys))
+            seen_keys: set[str] = set(existing_keys)
+            duplicate = 0
+            pending: list[dict[str, Any]] = []
+            for item in parsed:
+                legacy_source_key = item.get("legacy_source_key", "")
+                if item["source_key"] in seen_keys or legacy_source_key in existing_keys:
+                    duplicate += 1
+                    continue
+                seen_keys.add(item["source_key"])
+                pending.append(item)
+
+            fingerprint_samples: dict[str, dict[str, Any]] = {}
+            for item in pending:
+                fingerprint_samples.setdefault(item["fingerprint"], item)
+            fingerprint_cache: dict[str, SlowQueryFingerprint] = {}
+            for fingerprint_keys in _chunks(list(fingerprint_samples), 500):
+                fingerprints = db.query(SlowQueryFingerprint).filter(
+                    SlowQueryFingerprint.fingerprint.in_(fingerprint_keys)
+                ).all()
+                fingerprint_cache.update({item.fingerprint: item for item in fingerprints})
+            new_fingerprints = []
+            for fingerprint_key, item in fingerprint_samples.items():
+                if fingerprint_key in fingerprint_cache:
+                    continue
+                fingerprint = SlowQueryFingerprint(
+                    fingerprint=fingerprint_key,
+                    instance_id=item["instance_id"],
+                    host=item["host"],
+                    database_name=item["database_name"],
+                    db_user=item["db_user"],
+                    operation_type=item["operation_type"],
+                    normalized_sql=item["normalized_sql"],
+                    first_seen_at=item["occurred_at"],
+                    last_seen_at=item["occurred_at"],
+                )
+                fingerprint_cache[fingerprint_key] = fingerprint
+                new_fingerprints.append(fingerprint)
+            if new_fingerprints:
+                db.add_all(new_fingerprints)
+                db.flush()
+
+            for item in pending:
+                fingerprint = fingerprint_cache[item["fingerprint"]]
+                fingerprint.first_seen_at = min(fingerprint.first_seen_at, item["occurred_at"])
+                fingerprint.last_seen_at = max(fingerprint.last_seen_at, item["occurred_at"])
+                db.add(SlowQueryEvent(
+                    fingerprint_id=fingerprint.id,
+                    source_key=item["source_key"],
+                    source_line_num=item["source_line_num"],
+                    occurred_at=item["occurred_at"],
+                    query_time=item["query_time"],
+                    lock_time=item["lock_time"],
+                    rows_examined=item["rows_examined"],
+                    rows_sent=item["rows_sent"],
+                    killed=item["killed"],
+                ))
+            inserted = len(pending)
+
+            run.fetched_count += fetched_increment
+            run.inserted_count += inserted
+            run.duplicate_count += duplicate
+            run.skipped_count += skipped_increment
+            db.commit()
+            return inserted, duplicate
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    def _complete_run(self, run_id: int) -> None:
+        db = SessionLocal()
+        try:
+            run = db.query(SlowQuerySyncRun).filter(SlowQuerySyncRun.id == run_id).first()
+            if not run or run.status != "running":
+                raise RuntimeError(f"慢 SQL 同步记录状态异常：{run_id}")
+            now = beijing_now()
+            finalized = self._finalize_governance_effects(
+                db, run.window_end, now, (run.window_start, run.window_end)
+            )
+            run.deleted_count = self._cleanup(db, now)
+            run.status = "success"
+            run.finished_at = now
+            db.commit()
+            logger.info(
+                "Slow-query sync completed: run_id=%s fetched=%s inserted=%s duplicate=%s skipped=%s deleted=%s governance_finalized=%s",
+                run.id,
+                run.fetched_count,
+                run.inserted_count,
+                run.duplicate_count,
+                run.skipped_count,
+                run.deleted_count,
+                finalized,
+            )
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    @staticmethod
+    def _fail_run(run_id: int, exc: Exception) -> None:
+        db = SessionLocal()
+        try:
+            failed = db.query(SlowQuerySyncRun).filter(SlowQuerySyncRun.id == run_id).first()
+            if failed and failed.status == "running":
+                failed.status = "failed"
+                failed.finished_at = beijing_now()
+                failed.error_message = str(exc)[:1000]
+                db.commit()
+        except Exception:
+            db.rollback()
+            logger.exception("Failed to persist slow-query sync failure: run_id=%s", run_id)
+        finally:
+            db.close()
+
+    def _execute(self, run_id: int, lock_already_held: bool = False, raise_errors: bool = False) -> None:
+        acquired_here = False
+        if not lock_already_held:
+            acquired_here = _sync_lock.acquire(blocking=False)
+            if not acquired_here:
+                raise RuntimeError("慢 SQL 同步正在执行")
+        try:
+            window_start, window_end, trigger_type = self._run_window(run_id)
+            logger.info(
+                "Slow-query sync started: run_id=%s trigger=%s window=%s..%s db_batch_size=%s",
+                run_id,
+                trigger_type,
+                window_start,
+                window_end,
+                settings.slow_query_db_batch_size,
+            )
+            for page in self.gateway.iter_log_pages(window_start, window_end):
+                parsed: list[dict[str, Any]] = []
+                skipped = 0
+                source_stream_id = getattr(page, "source_stream_id", "")
+                source_stream_name = getattr(page, "stream_name", "")
+                for log in page:
+                    event = parse_lts_log(log, source_stream_id)
+                    if event:
+                        # Older rows from the original pro stream use the legacy key.
+                        # Keep checking it during the retention window to avoid a one-time replay.
+                        if source_stream_name != settings.huawei_lts_log_stream_name:
+                            event.pop("legacy_source_key", None)
+                        parsed.append(event)
+                    else:
+                        skipped += 1
+                batches: Iterable[list[dict[str, Any]]] = _chunks(
+                    parsed, settings.slow_query_db_batch_size
+                ) if parsed else ([],)
+                for index, batch in enumerate(batches):
+                    inserted, duplicate = self._persist_batch(
+                        run_id,
+                        batch,
+                        fetched_increment=len(page) if index == 0 else 0,
+                        skipped_increment=skipped if index == 0 else 0,
+                    )
+                    logger.info(
+                        "Slow-query DB batch committed: run_id=%s batch_count=%s inserted=%s duplicate=%s",
+                        run_id,
+                        len(batch),
+                        inserted,
+                        duplicate,
+                    )
+            self._complete_run(run_id)
+        except Exception as exc:
+            logger.exception("Slow-query sync failed: run_id=%s", run_id)
+            self._fail_run(run_id, exc)
+            if raise_errors:
+                raise
+        finally:
+            if lock_already_held or acquired_here:
+                _sync_lock.release()
+
+
+class SlowQueryReportService:
+    @staticmethod
+    def _window_start(days: int) -> datetime:
+        return datetime.combine(beijing_now().date() - timedelta(days=days - 1), time.min)
+
+    @staticmethod
+    def _governance_period_start(period: str, now: datetime) -> datetime:
+        if period == "year":
+            return datetime(now.year, 1, 1)
+        quarter_month = ((now.month - 1) // 3) * 3 + 1
+        return datetime(now.year, quarter_month, 1)
+
+    @staticmethod
+    def _latest_run(db: Any) -> dict[str, Any] | None:
+        run = db.query(SlowQuerySyncRun).order_by(SlowQuerySyncRun.id.desc()).first()
+        if not run:
+            return None
+        return {
+            "id": run.id,
+            "trigger_type": run.trigger_type,
+            "status": run.status,
+            "window_start": format_datetime(run.window_start),
+            "window_end": format_datetime(run.window_end),
+            "started_at": format_datetime(run.started_at),
+            "finished_at": format_datetime(run.finished_at),
+            "fetched_count": run.fetched_count,
+            "inserted_count": run.inserted_count,
+            "duplicate_count": run.duplicate_count,
+            "skipped_count": run.skipped_count,
+            "error_message": run.error_message,
+        }
+
+    def overview(self, days: int) -> dict[str, Any]:
+        db = SessionLocal()
+        try:
+            start = self._window_start(days)
+            totals = db.query(
+                func.count(SlowQueryEvent.id),
+                func.count(func.distinct(SlowQueryEvent.fingerprint_id)),
+                func.coalesce(func.sum(SlowQueryEvent.query_time), 0),
+                func.coalesce(func.sum(SlowQueryEvent.killed), 0),
+            ).filter(SlowQueryEvent.occurred_at >= start).one()
+            recurring = db.query(SlowQueryEvent.fingerprint_id).filter(
+                SlowQueryEvent.occurred_at >= start
+            ).group_by(SlowQueryEvent.fingerprint_id).having(
+                func.count(func.distinct(func.date(SlowQueryEvent.occurred_at))) >= min(5, days)
+            ).count()
+            databases = db.query(func.count(func.distinct(SlowQueryFingerprint.database_name))).join(
+                SlowQueryEvent, SlowQueryEvent.fingerprint_id == SlowQueryFingerprint.id
+            ).filter(SlowQueryEvent.occurred_at >= start).scalar() or 0
+            return {
+                "days": days,
+                "event_count": totals[0] or 0,
+                "fingerprint_count": totals[1] or 0,
+                "total_query_time": round(float(totals[2] or 0), 2),
+                "killed_count": totals[3] or 0,
+                "recurring_count": recurring,
+                "database_count": databases,
+                "latest_sync": self._latest_run(db),
+                "retention_days": settings.slow_query_retention_days,
+                "manual_sync_minutes": settings.slow_query_manual_sync_minutes,
+                "scheduled_sync_enabled": settings.huawei_lts_slow_query_enabled,
+            }
+        finally:
+            db.close()
+
+    def trend(self, days: int) -> list[dict[str, Any]]:
+        db = SessionLocal()
+        try:
+            start = self._window_start(days)
+            rows = db.query(
+                func.date(SlowQueryEvent.occurred_at).label("day"),
+                func.count(SlowQueryEvent.id).label("event_count"),
+                func.coalesce(func.sum(SlowQueryEvent.query_time), 0).label("total_query_time"),
+                func.coalesce(func.sum(SlowQueryEvent.killed), 0).label("killed_count"),
+            ).filter(SlowQueryEvent.occurred_at >= start).group_by(
+                func.date(SlowQueryEvent.occurred_at)
+            ).order_by(func.date(SlowQueryEvent.occurred_at)).all()
+            values = {str(row.day): row for row in rows}
+            result = []
+            for offset in range(days):
+                day = (start.date() + timedelta(days=offset)).isoformat()
+                row = values.get(day)
+                result.append({
+                    "date": day,
+                    "event_count": int(row.event_count) if row else 0,
+                    "total_query_time": round(float(row.total_query_time), 2) if row else 0,
+                    "killed_count": int(row.killed_count) if row else 0,
+                })
+            return result
+        finally:
+            db.close()
+
+    def governance_summary(
+        self,
+        period: str = "quarter",
+        database_name: str = "",
+        keyword: str = "",
+        owner: str = "",
+        project_group: str = "",
+        effects_page: int = 1,
+        effects_page_size: int = 10,
+    ) -> dict[str, Any]:
+        """Summarize the current queue and durable outcomes for a governance reporting period."""
+        db = SessionLocal()
+        try:
+            now = beijing_now()
+            active_start = datetime.combine(
+                now.date() - timedelta(days=settings.slow_query_retention_days - 1), time.min
+            )
+            report_start = self._governance_period_start(period, now)
+            active_stats = db.query(
+                SlowQueryEvent.fingerprint_id.label("fingerprint_id"),
+                func.count(SlowQueryEvent.id).label("event_count"),
+                func.coalesce(func.sum(SlowQueryEvent.query_time), 0).label("total_query_time"),
+            ).filter(SlowQueryEvent.occurred_at >= active_start).group_by(
+                SlowQueryEvent.fingerprint_id
+            ).subquery()
+            query = db.query(SlowQueryFingerprint, active_stats).join(
+                active_stats, active_stats.c.fingerprint_id == SlowQueryFingerprint.id
+            )
+            if database_name:
+                query = query.filter(SlowQueryFingerprint.database_name == database_name)
+            if project_group:
+                query = query.filter(SlowQueryFingerprint.project_group == project_group.strip())
+            if owner:
+                query = query.filter(SlowQueryFingerprint.owner == owner.strip())
+            if keyword:
+                term = f"%{keyword.strip()}%"
+                query = query.filter(or_(
+                    SlowQueryFingerprint.normalized_sql.like(term),
+                    SlowQueryFingerprint.database_name.like(term),
+                    SlowQueryFingerprint.project_group.like(term),
+                    SlowQueryFingerprint.owner.like(term),
+                ))
+            rows = query.all()
+
+            summary = {status: 0 for status in ("pending", "processing", "resolved", "ignored")}
+            summary["unassigned_count"] = 0
+            summary["unassigned_group_count"] = 0
+            owners: dict[str, dict[str, Any]] = {}
+            groups: dict[str, dict[str, Any]] = {}
+            for row in rows:
+                item = row[0]
+                status = item.governance_status or "pending"
+                if status in summary:
+                    summary[status] += 1
+                owner_name = item.owner.strip() or "未分配"
+                if owner_name == "未分配" and status in ("pending", "processing"):
+                    summary["unassigned_count"] += 1
+                owner_row = owners.setdefault(owner_name, {
+                    "owner": owner_name, "total": 0, "pending": 0, "processing": 0,
+                    "resolved": 0, "ignored": 0, "total_query_time": 0.0,
+                })
+                owner_row["total"] += 1
+                if status in ("pending", "processing", "resolved", "ignored"):
+                    owner_row[status] += 1
+                owner_row["total_query_time"] += float(row.total_query_time or 0)
+                group_name = item.project_group.strip() or "未分配项目组"
+                if group_name == "未分配项目组" and status in ("pending", "processing"):
+                    summary["unassigned_group_count"] += 1
+                group_row = groups.setdefault(group_name, {
+                    "project_group": group_name, "total": 0, "pending": 0, "processing": 0,
+                    "resolved": 0, "ignored": 0, "total_query_time": 0.0,
+                })
+                group_row["total"] += 1
+                if status in ("pending", "processing", "resolved", "ignored"):
+                    group_row[status] += 1
+                group_row["total_query_time"] += float(row.total_query_time or 0)
+            history_query = db.query(SlowQueryGovernanceHistory, SlowQueryFingerprint).join(
+                SlowQueryFingerprint, SlowQueryFingerprint.id == SlowQueryGovernanceHistory.fingerprint_id
+            ).filter(
+                SlowQueryGovernanceHistory.status == "resolved",
+                SlowQueryGovernanceHistory.effect_status.in_(("observing", "improved", "recurring")),
+                SlowQueryGovernanceHistory.changed_at >= report_start,
+            )
+            if database_name:
+                history_query = history_query.filter(SlowQueryFingerprint.database_name == database_name)
+            if project_group:
+                history_query = history_query.filter(
+                    SlowQueryGovernanceHistory.project_group == project_group.strip()
+                )
+            if owner:
+                history_query = history_query.filter(SlowQueryGovernanceHistory.owner == owner.strip())
+            if keyword:
+                term = f"%{keyword.strip()}%"
+                history_query = history_query.filter(or_(
+                    SlowQueryFingerprint.normalized_sql.like(term),
+                    SlowQueryFingerprint.database_name.like(term),
+                    SlowQueryGovernanceHistory.project_group.like(term),
+                    SlowQueryGovernanceHistory.owner.like(term),
+                ))
+            summary["completed_count"] = history_query.filter(
+                SlowQueryGovernanceHistory.effect_status.in_(("improved", "recurring"))
+            ).count()
+            summary["improved_count"] = history_query.filter(
+                SlowQueryGovernanceHistory.effect_status == "improved"
+            ).count()
+            summary["recurring_count"] = history_query.filter(
+                SlowQueryGovernanceHistory.effect_status == "recurring"
+            ).count()
+            summary["observing_count"] = history_query.filter(
+                SlowQueryGovernanceHistory.effect_status == "observing"
+            ).count()
+            effects_total = history_query.count()
+            history_rows = history_query.order_by(
+                SlowQueryGovernanceHistory.changed_at.desc()
+            ).offset((effects_page - 1) * effects_page_size).limit(effects_page_size).all()
+            effects = self._governance_effects(db, history_rows, now)
+            owner_items = sorted(
+                owners.values(),
+                key=lambda item: (item["pending"] + item["processing"], item["total_query_time"]),
+                reverse=True,
+            )
+            for item in owner_items:
+                item["total_query_time"] = round(item["total_query_time"], 2)
+            group_items = sorted(
+                groups.values(),
+                key=lambda item: (item["pending"] + item["processing"], item["total_query_time"]),
+                reverse=True,
+            )
+            for item in group_items:
+                item["total_query_time"] = round(item["total_query_time"], 2)
+            return {
+                "period": period,
+                "period_start": format_datetime(report_start),
+                "summary": summary,
+                "groups": group_items,
+                "owners": owner_items,
+                "effects": effects,
+                "effects_total": effects_total,
+                "effects_page": effects_page,
+                "effects_page_size": effects_page_size,
+                "comparison_days": 7,
+                "comparison_basis": "每次保存已解决状态的治理时间",
+            }
+        finally:
+            db.close()
+
+    @staticmethod
+    def _governance_effects(db: Any, rows: list[Any], now: datetime) -> list[dict[str, Any]]:
+        if not rows:
+            return []
+        observing = [row[0] for row in rows if row[0].effect_status == "observing"]
+        fingerprint_ids = {history.fingerprint_id for history in observing}
+        earliest = min((history.changed_at for history in observing), default=now)
+        latest = max((min(now, history.observation_window_end) for history in observing), default=now)
+        events = db.query(
+            SlowQueryEvent.fingerprint_id,
+            SlowQueryEvent.occurred_at,
+            SlowQueryEvent.query_time,
+        ).filter(
+            SlowQueryEvent.fingerprint_id.in_(fingerprint_ids),
+            SlowQueryEvent.occurred_at >= earliest,
+            SlowQueryEvent.occurred_at < latest,
+        ).all()
+        grouped: dict[int, list[Any]] = {fingerprint_id: [] for fingerprint_id in fingerprint_ids}
+        for event in events:
+            grouped[event.fingerprint_id].append(event)
+
+        result = []
+        for history, item in rows:
+            window_end = min(now, history.observation_window_end)
+            observed_days = max(0.0, (window_end - history.changed_at).total_seconds() / 86400)
+            if history.effect_status == "observing":
+                after = [
+                    event for event in grouped.get(item.id, [])
+                    if history.changed_at <= event.occurred_at < window_end
+                ]
+                after_count = len(after)
+                after_time = sum(float(event.query_time or 0) for event in after)
+            else:
+                after_count = history.after_event_count
+                after_time = float(history.after_total_query_time or 0)
+            result.append({
+                "id": item.id,
+                "fingerprint": item.fingerprint,
+                "normalized_sql": item.normalized_sql,
+                "database_name": item.database_name,
+                "project_group": history.project_group.strip() or "未分配项目组",
+                "owner": history.owner.strip() or "未分配",
+                "resolved_at": format_datetime(history.changed_at),
+                "observed_days": round(observed_days, 1),
+                "before_event_count": history.baseline_event_count,
+                "after_event_count": after_count,
+                "before_total_query_time": round(float(history.baseline_total_query_time or 0), 2),
+                "after_total_query_time": round(after_time, 2),
+                "effect_status": history.effect_status,
+                "evaluated_at": format_datetime(history.evaluated_at),
+            })
+        return result
+
+    def list_fingerprints(
+        self,
+        days: int,
+        page: int,
+        page_size: int,
+        instance_id: str = "",
+        database_name: str = "",
+        status: str = "",
+        keyword: str = "",
+        active_days_min: int = 0,
+        rank_by: str = "total_time",
+    ) -> dict[str, Any]:
+        db = SessionLocal()
+        try:
+            start = self._window_start(days)
+            stats = db.query(
+                SlowQueryEvent.fingerprint_id.label("fingerprint_id"),
+                func.count(SlowQueryEvent.id).label("event_count"),
+                func.count(func.distinct(func.date(SlowQueryEvent.occurred_at))).label("active_days"),
+                func.sum(SlowQueryEvent.query_time).label("total_query_time"),
+                func.avg(SlowQueryEvent.query_time).label("avg_query_time"),
+                func.max(SlowQueryEvent.query_time).label("max_query_time"),
+                func.avg(SlowQueryEvent.rows_examined).label("avg_rows_examined"),
+                func.max(SlowQueryEvent.rows_examined).label("max_rows_examined"),
+                func.sum(SlowQueryEvent.killed).label("killed_count"),
+                func.max(SlowQueryEvent.occurred_at).label("last_seen_at"),
+            ).filter(SlowQueryEvent.occurred_at >= start).group_by(SlowQueryEvent.fingerprint_id).subquery()
+            query = db.query(SlowQueryFingerprint, stats).join(stats, stats.c.fingerprint_id == SlowQueryFingerprint.id)
+            if instance_id:
+                query = query.filter(SlowQueryFingerprint.instance_id == instance_id)
+            if database_name:
+                query = query.filter(SlowQueryFingerprint.database_name == database_name)
+            if status:
+                query = query.filter(SlowQueryFingerprint.governance_status == status)
+            if active_days_min:
+                query = query.filter(stats.c.active_days >= active_days_min)
+            if keyword:
+                term = f"%{keyword.strip()}%"
+                query = query.filter(or_(
+                    SlowQueryFingerprint.normalized_sql.like(term),
+                    SlowQueryFingerprint.instance_id.like(term),
+                    SlowQueryFingerprint.database_name.like(term),
+                    SlowQueryFingerprint.project_group.like(term),
+                    SlowQueryFingerprint.owner.like(term),
+                ))
+            total = query.count()
+            order_columns = {
+                "count": stats.c.event_count,
+                "max_time": stats.c.max_query_time,
+                "rows": stats.c.max_rows_examined,
+                "killed": stats.c.killed_count,
+                "active_days": stats.c.active_days,
+                "total_time": stats.c.total_query_time,
+            }
+            rows = query.order_by(order_columns[rank_by].desc(), stats.c.last_seen_at.desc()).offset(
+                (page - 1) * page_size
+            ).limit(page_size).all()
+            items = []
+            for row in rows:
+                item = row[0]
+                items.append({
+                    "id": item.id,
+                    "fingerprint": item.fingerprint,
+                    "instance_id": item.instance_id,
+                    "host": item.host,
+                    "database_name": item.database_name,
+                    "db_user": item.db_user,
+                    "operation_type": item.operation_type,
+                    "normalized_sql": item.normalized_sql,
+                    "governance_status": item.governance_status,
+                    "owner": item.owner,
+                    "project_group": item.project_group,
+                    "remark": item.remark,
+                    "event_count": int(row.event_count or 0),
+                    "active_days": int(row.active_days or 0),
+                    "total_query_time": round(float(row.total_query_time or 0), 2),
+                    "avg_query_time": round(float(row.avg_query_time or 0), 3),
+                    "max_query_time": round(float(row.max_query_time or 0), 3),
+                    "avg_rows_examined": round(float(row.avg_rows_examined or 0)),
+                    "max_rows_examined": int(row.max_rows_examined or 0),
+                    "killed_count": int(row.killed_count or 0),
+                    "last_seen_at": format_datetime(row.last_seen_at),
+                })
+            return {"total": total, "items": items}
+        finally:
+            db.close()
+
+    def detail(self, fingerprint_id: int, days: int) -> dict[str, Any]:
+        db = SessionLocal()
+        try:
+            item = db.query(SlowQueryFingerprint).filter(SlowQueryFingerprint.id == fingerprint_id).first()
+            if not item:
+                raise ValueError("慢 SQL 指纹不存在")
+            start = self._window_start(days)
+            stats = db.query(
+                func.count(SlowQueryEvent.id),
+                func.count(func.distinct(func.date(SlowQueryEvent.occurred_at))),
+                func.coalesce(func.sum(SlowQueryEvent.query_time), 0),
+                func.coalesce(func.avg(SlowQueryEvent.query_time), 0),
+                func.coalesce(func.max(SlowQueryEvent.query_time), 0),
+                func.coalesce(func.avg(SlowQueryEvent.rows_examined), 0),
+                func.coalesce(func.max(SlowQueryEvent.rows_examined), 0),
+                func.coalesce(func.sum(SlowQueryEvent.killed), 0),
+            ).filter(SlowQueryEvent.fingerprint_id == fingerprint_id, SlowQueryEvent.occurred_at >= start).one()
+            events = db.query(SlowQueryEvent).filter(
+                SlowQueryEvent.fingerprint_id == fingerprint_id,
+                SlowQueryEvent.occurred_at >= start,
+            ).order_by(SlowQueryEvent.occurred_at.desc()).limit(5).all()
+            return {
+                "id": item.id,
+                "fingerprint": item.fingerprint,
+                "instance_id": item.instance_id,
+                "host": item.host,
+                "database_name": item.database_name,
+                "db_user": item.db_user,
+                "operation_type": item.operation_type,
+                "normalized_sql": item.normalized_sql,
+                "governance_status": item.governance_status,
+                "owner": item.owner,
+                "project_group": item.project_group,
+                "remark": item.remark,
+                "first_seen_at": format_datetime(item.first_seen_at),
+                "last_seen_at": format_datetime(item.last_seen_at),
+                "event_count": int(stats[0] or 0),
+                "active_days": int(stats[1] or 0),
+                "total_query_time": round(float(stats[2] or 0), 2),
+                "avg_query_time": round(float(stats[3] or 0), 3),
+                "max_query_time": round(float(stats[4] or 0), 3),
+                "avg_rows_examined": round(float(stats[5] or 0)),
+                "max_rows_examined": int(stats[6] or 0),
+                "killed_count": int(stats[7] or 0),
+                "events": [{
+                    "id": event.id,
+                    "occurred_at": format_datetime(event.occurred_at),
+                    "query_time": event.query_time,
+                    "lock_time": event.lock_time,
+                    "rows_examined": event.rows_examined,
+                    "rows_sent": event.rows_sent,
+                    "killed": bool(event.killed),
+                } for event in events],
+            }
+        finally:
+            db.close()
+
+    def filters(self) -> dict[str, list[str]]:
+        db = SessionLocal()
+        try:
+            start = self._window_start(settings.slow_query_retention_days)
+            base = db.query(SlowQueryFingerprint).join(
+                SlowQueryEvent, SlowQueryEvent.fingerprint_id == SlowQueryFingerprint.id
+            ).filter(SlowQueryEvent.occurred_at >= start)
+            instances = [row[0] for row in base.with_entities(SlowQueryFingerprint.instance_id).filter(
+                SlowQueryFingerprint.instance_id != ""
+            ).distinct().order_by(SlowQueryFingerprint.instance_id).all()]
+            active_databases = {row[0] for row in base.with_entities(SlowQueryFingerprint.database_name).filter(
+                SlowQueryFingerprint.database_name != ""
+            ).distinct().all()}
+            history_databases = {row[0] for row in db.query(SlowQueryFingerprint.database_name).join(
+                SlowQueryGovernanceHistory,
+                SlowQueryGovernanceHistory.fingerprint_id == SlowQueryFingerprint.id,
+            ).filter(SlowQueryFingerprint.database_name != "").distinct().all()}
+            current_owners = {
+                row[0].strip() for row in db.query(SlowQueryFingerprint.owner).filter(
+                    SlowQueryFingerprint.owner != ""
+                ).distinct().all() if row[0].strip()
+            }
+            history_owners = {
+                row[0].strip() for row in db.query(SlowQueryGovernanceHistory.owner).filter(
+                    SlowQueryGovernanceHistory.owner != ""
+                ).distinct().all() if row[0].strip()
+            }
+            current_groups = {
+                row[0].strip() for row in db.query(SlowQueryFingerprint.project_group).filter(
+                    SlowQueryFingerprint.project_group != ""
+                ).distinct().all() if row[0].strip()
+            }
+            history_groups = {
+                row[0].strip() for row in db.query(SlowQueryGovernanceHistory.project_group).filter(
+                    SlowQueryGovernanceHistory.project_group != ""
+                ).distinct().all() if row[0].strip()
+            }
+            application_groups = {
+                row[0].strip() for row in db.query(Application.project_group).filter(
+                    Application.is_deleted == 0,
+                    Application.project_group != "",
+                ).distinct().all() if row[0].strip()
+            }
+            return {
+                "instances": instances,
+                "databases": sorted(active_databases | history_databases),
+                "owners": sorted(current_owners | history_owners),
+                "project_groups": sorted(current_groups | history_groups | application_groups),
+            }
+        finally:
+            db.close()
+
+    def update_governance(
+        self,
+        fingerprint_id: int,
+        status: str,
+        owner: str,
+        remark: str,
+        user_id: int,
+        user_name: str = "",
+        project_group: str = "",
+    ) -> None:
+        db = SessionLocal()
+        try:
+            item = db.query(SlowQueryFingerprint).filter(SlowQueryFingerprint.id == fingerprint_id).first()
+            if not item:
+                raise ValueError("慢 SQL 指纹不存在")
+            owner = owner.strip()
+            project_group = project_group.strip()
+            remark = remark.strip()
+            starts_resolution_cycle = status == "resolved" and item.governance_status != "resolved"
+            latest = db.query(SlowQueryGovernanceHistory).filter(
+                SlowQueryGovernanceHistory.fingerprint_id == fingerprint_id
+            ).order_by(SlowQueryGovernanceHistory.id.desc()).first()
+            if (
+                latest
+                and latest.status == status
+                and latest.owner == owner
+                and latest.project_group == project_group
+                and latest.remark == remark
+            ):
+                return
+            now = beijing_now()
+            if item.governance_status == "resolved" and status != "resolved":
+                db.query(SlowQueryGovernanceHistory).filter(
+                    SlowQueryGovernanceHistory.fingerprint_id == fingerprint_id,
+                    SlowQueryGovernanceHistory.status == "resolved",
+                    SlowQueryGovernanceHistory.effect_status == "observing",
+                ).update({
+                    SlowQueryGovernanceHistory.effect_status: "reopened",
+                    SlowQueryGovernanceHistory.evaluated_at: now,
+                }, synchronize_session=False)
+            baseline_start = None
+            baseline_count = 0
+            baseline_time = 0.0
+            observation_end = None
+            effect_status = ""
+            if starts_resolution_cycle:
+                baseline_start = now - timedelta(days=7)
+                baseline = db.query(
+                    func.count(SlowQueryEvent.id),
+                    func.coalesce(func.sum(SlowQueryEvent.query_time), 0),
+                ).filter(
+                    SlowQueryEvent.fingerprint_id == fingerprint_id,
+                    SlowQueryEvent.occurred_at >= baseline_start,
+                    SlowQueryEvent.occurred_at < now,
+                ).one()
+                baseline_count = int(baseline[0] or 0)
+                baseline_time = round(float(baseline[1] or 0), 2)
+                observation_end = now + timedelta(days=7)
+                effect_status = "observing"
+            db.add(SlowQueryGovernanceHistory(
+                fingerprint_id=fingerprint_id,
+                status=status,
+                owner=owner,
+                project_group=project_group,
+                remark=remark,
+                changed_at=now,
+                changed_by_name=user_name,
+                baseline_window_start=baseline_start,
+                baseline_window_end=now if starts_resolution_cycle else None,
+                baseline_event_count=baseline_count,
+                baseline_total_query_time=baseline_time,
+                observation_window_end=observation_end,
+                effect_status=effect_status,
+                create_user=user_id,
+            ))
+            item.governance_status = status
+            item.owner = owner
+            item.project_group = project_group
+            item.remark = remark
+            item.update_user = user_id
+            item.governance_updated_at = now
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    def list_sync_runs(self, page: int, page_size: int) -> dict[str, Any]:
+        db = SessionLocal()
+        try:
+            query = db.query(SlowQuerySyncRun)
+            total = query.count()
+            runs = query.order_by(SlowQuerySyncRun.id.desc()).offset((page - 1) * page_size).limit(page_size).all()
+            return {"total": total, "items": [self._latest_run_row(run) for run in runs]}
+        finally:
+            db.close()
+
+    @staticmethod
+    def _latest_run_row(run: SlowQuerySyncRun) -> dict[str, Any]:
+        return {
+            "id": run.id,
+            "trigger_type": run.trigger_type,
+            "status": run.status,
+            "window_start": format_datetime(run.window_start),
+            "window_end": format_datetime(run.window_end),
+            "started_at": format_datetime(run.started_at),
+            "finished_at": format_datetime(run.finished_at),
+            "fetched_count": run.fetched_count,
+            "inserted_count": run.inserted_count,
+            "duplicate_count": run.duplicate_count,
+            "skipped_count": run.skipped_count,
+            "deleted_count": run.deleted_count,
+            "error_message": run.error_message,
+            "created_by_name": run.created_by_name,
+        }

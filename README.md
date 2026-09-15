@@ -1,6 +1,6 @@
 # 运维平台
 
-面向研发与运维团队的内部管理平台，用于统一管理应用服务、Kubernetes Pod、华为云 ECS 资源、任务计划、预发/生产发布，以及 RabbitMQ 消息批量投递。
+面向研发与运维团队的内部管理平台，用于统一管理应用服务、Kubernetes Pod、华为云资源、RDS 慢 SQL、任务计划、预发/生产发布，以及 RabbitMQ 消息批量投递。
 
 前端基于 Vue 2 + Element UI，后端基于 FastAPI。平台使用 MySQL 持久化业务数据；Jenkins、Kubernetes、华为云和 RabbitMQ 均为外部系统，通过环境变量注入连接配置和凭据。
 
@@ -11,6 +11,7 @@
 - 发布：预发环境通过 Jenkins 批量触发前后端 Job；生产前端通过 Jenkins 发布，生产后端从华为云 SWR 获取镜像并滚动更新 Kubernetes Deployment。
 - 运行状态：按测试、预发、生产环境查看 Pod 状态、资源 Request/Limit、运行时长和容器日志；后端发布状态可关联最近发布批次与 Pod 明细。
 - 资源：同步华为云 ECS 清单和 CES 近 30 天聚合指标，辅助识别低利用率主机。
+- 数据库：每天从华为云 LTS 同步 RDS 慢查询，按脱敏 SQL 指纹展示近 7/30 天趋势、排行、明细和治理记录。
 - 自动化：维护 Shell/Python 定时任务、执行日志和失败通知；内置资源同步与审计日志清理调度。
 - 工具：按行生成 RabbitMQ 消息，支持 Header、模板、发送间隔、持久化和投递记录。
 
@@ -19,7 +20,7 @@
 | 角色 | 权限范围 |
 | --- | --- |
 | `system_admin` | 全部功能，包括发布、资源、任务、系统配置、用户与角色管理。 |
-| `normal_user` | 应用服务台账、发布看板、容器环境与 Pod 日志查询。 |
+| `normal_user` | 应用服务台账、发布看板、容器环境与 Pod 日志查询，以及慢 SQL 查看和治理维护。 |
 
 首次启动时，如 `INITIAL_ADMIN_USERNAME` 尚不存在且配置了 `INITIAL_ADMIN_PASSWORD`，后端会创建首个系统管理员。
 
@@ -34,6 +35,7 @@
 | 容器 | Pod 明细与日志 | 查看状态、重启次数、节点、镜像、运行时长、CPU/内存 Request/Limit，以及多容器日志。 |
 | 资源 | 云服务器 | 同步与查询华为云 ECS 资源清单。 |
 | 资源 | 闲置主机发现 | 依据近 30 天 CPU、内存平均利用率识别候选闲置主机，支持确认与 30 天隐藏周期。 |
+| 数据库 | 慢 SQL 治理 | LTS 每日/管理员手动同步、SQL 指纹归类、趋势与 Top 排行、性能明细、项目组/负责人协作和治理成效。 |
 | 任务计划 | 任务管理 | 管理 Shell/Python 脚本、Cron、手动执行、超时和失败通知。 |
 | 应用发布 | 预发发布 | 发布前检查、按间隔触发 Jenkins Job、批次/明细/控制台日志、可跳过检查失败项。 |
 | 应用发布 | 生产发布 | 前端 Jenkins 发布；后端 SWR 最新镜像发布、Kubernetes 滚动等待、停止后续下发。 |
@@ -45,7 +47,7 @@
 
 1. **仅限内部受控环境。** 平台可读取生产 Pod 日志、调用 Jenkins、更新生产 Deployment、发送 RabbitMQ 消息。必须经由受限网络访问，并为系统管理员分配最小必要权限。
 2. **凭据只能通过环境变量或密钥管理注入。** 不要提交 `.env.dev`、`.env.prod`、kubeconfig、Jenkins Token、华为云 AK/SK、RabbitMQ 密码或数据库密码。
-3. **MySQL 是唯一业务数据源。** 用户、发布批次、任务、资源、闲置发现、消息投递和审计日志均保存在同一个 MySQL 数据库。部署前应完成备份与恢复演练。
+3. **MySQL 是唯一业务数据源。** 用户、发布批次、任务、资源、慢 SQL 指纹与事件、消息投递和审计日志均保存在同一个 MySQL 数据库。部署前应完成备份与恢复演练。
 4. **生产后端发布没有自动回滚。** 平台会记录发布前镜像，并等待 Kubernetes Deployment 与新 Pod 就绪；发布失败需根据批次记录人工处理或回滚。
 5. **MQ 投递成功仅表示请求已被 RabbitMQ 接收并路由。** 不代表消费者已成功处理业务消息。消息内容、Exchange、Routing Key 和 Header 必须由业务方确认。
 6. **内置调度要求后端单实例运行。** 后端进程内运行 APScheduler，负责任务计划、华为云同步和审计清理。生产环境默认只能运行一个 `backend` 副本；若要多副本部署，需先引入分布式锁或独立调度器。
@@ -112,7 +114,7 @@ ops-platform/
 | 数据库 | MySQL 8、PyMySQL |
 | 调度 | APScheduler |
 | 容器与发布 | Docker Compose、Nginx、Kubernetes Python Client、Jenkins REST API |
-| 云与消息 | 华为云 ECS/CES/SWR SDK、RabbitMQ Management API |
+| 云与消息 | 华为云 ECS/CES/SWR/LTS SDK、RabbitMQ Management API |
 
 ## 配置说明
 
@@ -126,6 +128,7 @@ ops-platform/
 | Jenkins | `JENKINS_PRE_*`、`JENKINS_PROD_*` | 预发/生产 Jenkins 调用与下发间隔。 |
 | SWR | `HUAWEI_SWR_*` | 生产后端从 SWR 查询最新镜像 Tag。 |
 | 华为云资源 | `HUAWEI_ECS_*`、`HUAWEI_IDLE_*` | ECS 清单、CES 指标与闲置识别。 |
+| LTS 慢 SQL | `HUAWEI_LTS_*`、`SLOW_QUERY_*` | RDS 慢日志同步、分页、超时和 30 天保留。AK/SK 复用 `HUAWEI_ECS_AK/SK`。 |
 | RabbitMQ | `RABBITMQ_*`、`MQ_PUBLISH_RETENTION_DAYS` | MQ 消息批量投递。 |
 | 审计 | `OPERATION_LOG_*` | 操作日志自动清理。 |
 
@@ -208,6 +211,10 @@ Get-Content -Raw ops-backend/app/sql/001_init_schema.sql | mysql -u ops_user -p 
 
 ```powershell
 Get-Content -Raw ops-backend/app/sql/002_release_item_jenkins_build_fields.sql | mysql -u ops_user -p ops
+Get-Content -Raw ops-backend/app/sql/006_slow_query.sql | mysql -u ops_user -p ops
+Get-Content -Raw ops-backend/app/sql/007_slow_query_governance_time.sql | mysql -u ops_user -p ops
+Get-Content -Raw ops-backend/app/sql/008_slow_query_governance_history.sql | mysql -u ops_user -p ops
+Get-Content -Raw ops-backend/app/sql/009_slow_query_project_group.sql | mysql -u ops_user -p ops
 ```
 
 后端启动时只会创建缺失表，不会自动执行 `ALTER TABLE`、删除列、索引或历史数据。
@@ -276,7 +283,8 @@ docker compose logs --tail=200 backend frontend
 
 ## 运行维护
 
-- 每日 `01:00`（Asia/Shanghai）同步华为云 ECS 清单；每日 `02:00` 固定采集闲置主机监控数据。
+- 每日 `01:00`（Asia/Shanghai）同步华为云 ECS 清单；每日 `02:00` 固定采集闲置主机监控数据，并在启用后同步前一个北京时间自然日的 LTS 慢查询。
+- 慢 SQL 原始事件和同步记录保留 30 天；治理操作、被治理的 SQL 指纹和成效快照长期保留，供季度或年度复盘。手动同步默认补拉最近 3 小时，重叠窗口按 LTS 日志事件去重；数据库默认每 500 条提交一次，失败后可安全重试补齐。
 - 每日 `03:30` 按 `OPERATION_LOG_RETENTION_DAYS` 清理过期操作日志。
 - 闲置主机“最后采集时间”表示 CES 指标采集批次的启动时间；手工点击“同步监控数据”会额外更新该时间，但不会影响次日 `02:00` 的定时采集。
 - 发布记录在运行中每 30 秒同步并刷新 Jenkins 状态；详情页可查看 Jenkins 控制台和批次执行日志。

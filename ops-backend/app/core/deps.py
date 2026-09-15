@@ -29,5 +29,12 @@ def require_system_admin(current_user=Depends(get_current_user)):
     return current_user
 
 
+def require_slow_query_access(current_user=Depends(get_current_user)):
+    role_names = {role.name for role in current_user.roles}
+    if not role_names.intersection({"system_admin", "normal_user"}):
+        raise HTTPException(status_code=403, detail="需要开发人员或系统管理员权限")
+    return current_user
+
+
 # 兼容旧模块的依赖名，业务接口统一使用 require_system_admin。
 require_admin = require_system_admin

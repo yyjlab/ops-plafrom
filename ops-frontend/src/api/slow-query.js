@@ -1,0 +1,11 @@
+import request from '@/utils/request'
+
+export const getSlowQueryOverview = params => request({ url: '/api/v1/database/slow-queries/overview', method: 'get', params })
+export const getSlowQueryTrend = params => request({ url: '/api/v1/database/slow-queries/trend', method: 'get', params })
+export const getSlowQueryGovernanceSummary = params => request({ url: '/api/v1/database/slow-queries/governance-summary', method: 'get', params })
+export const getSlowQueryFilters = () => request({ url: '/api/v1/database/slow-queries/filters', method: 'get' })
+export const getSlowQueries = params => request({ url: '/api/v1/database/slow-queries', method: 'get', params })
+export const getSlowQueryDetail = (id, params) => request({ url: `/api/v1/database/slow-queries/${id}`, method: 'get', params })
+export const updateSlowQueryGovernance = (id, data) => request({ url: `/api/v1/database/slow-queries/${id}/governance`, method: 'patch', data })
+export const getSlowQuerySyncRuns = params => request({ url: '/api/v1/database/slow-queries/sync-runs', method: 'get', params })
+export const startSlowQuerySync = () => request({ url: '/api/v1/database/slow-queries/sync-runs', method: 'post' })

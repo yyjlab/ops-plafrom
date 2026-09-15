@@ -18,5 +18,9 @@ def list_roles(db: Session = Depends(get_db), _=Depends(require_system_admin)):
         "description": role.description or "",
         "user_count": len(role.users),
         "built_in": True,
-        "permissions": ["全部模块与操作"] if role.name == "system_admin" else ["容器：测试环境", "容器：预发环境", "容器：生产环境"],
+        "permissions": ["全部模块与操作"] if role.name == "system_admin" else [
+            "应用：服务台账与发布看板",
+            "容器：测试、预发与生产环境",
+            "数据库：慢 SQL 查看与治理维护",
+        ],
     } for role in roles])

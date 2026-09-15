@@ -6,14 +6,14 @@ from ipaddress import ip_address
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import applications, audit, auth, k8s, mq, resource, roles, system_config, task, users
+from app.api import applications, audit, auth, k8s, mq, resource, roles, slow_query, system_config, task, users
 from app.core.config import settings
 from app.core.security import decode_access_token
 from app.db.init_db import init_db
 from app.db.session import SessionLocal
 from app.models.audit import OperationLog
 from app.models.user import User
-from app.services import audit_scheduler, resource_scheduler, task_service
+from app.services import audit_scheduler, resource_scheduler, slow_query_scheduler, task_service
 from app.services.mq_publish_service import recover_interrupted_batches
 
 logger = logging.getLogger(__name__)
@@ -39,10 +39,12 @@ async def lifespan(_: FastAPI):
     recover_interrupted_batches()
     task_service.start_scheduler()
     resource_scheduler.start_scheduler()
+    slow_query_scheduler.start_scheduler()
     audit_scheduler.start_scheduler()
     yield
     task_service.stop_scheduler()
     resource_scheduler.stop_scheduler()
+    slow_query_scheduler.stop_scheduler()
     audit_scheduler.stop_scheduler()
 
 
@@ -67,6 +69,8 @@ def _module_for_path(path: str) -> str:
         return "任务计划"
     if "/mq-publish" in path:
         return "应用工具"
+    if "/database/" in path:
+        return "数据库"
     if "/deployments" in path or "/applications" in path:
         return "应用发布"
     if "/system/" in path:
@@ -145,5 +149,5 @@ def health():
     return {"status": "ok", "service": "ops-platform"}
 
 
-for router in [auth.router, users.router, roles.router, system_config.router, audit.router, k8s.router, resource.router, task.router, applications.router, mq.router]:
+for router in [auth.router, users.router, roles.router, system_config.router, audit.router, k8s.router, resource.router, task.router, applications.router, mq.router, slow_query.router]:
     app.include_router(router)

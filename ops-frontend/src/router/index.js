@@ -39,6 +39,12 @@ export const asyncRoutes = [
     ]
   },
   {
+    path: '/database', component: Layout, name: 'Database', redirect: '/database/slow-queries', alwaysShow: true,
+    meta: { title: '数据库', icon: 'database', roles: allUsers }, children: [
+      { path: 'slow-queries', name: 'SlowQueries', component: () => import('@/views/database/SlowQuery'), meta: { title: '慢 SQL 治理', icon: 'mysql', roles: allUsers }}
+    ]
+  },
+  {
     path: '/tasks', component: Layout, name: 'Tasks', redirect: '/tasks/manage', alwaysShow: true,
     meta: { title: '任务计划', icon: 'event', roles: adminOnly }, children: [
       { path: 'manage', name: 'TaskManage', component: () => import('@/views/tasks/TaskManage'), meta: { title: '任务管理', icon: 'manage', roles: adminOnly }},
@@ -57,12 +63,6 @@ export const asyncRoutes = [
     path: '/tools', component: Layout, name: 'ApplicationTools', redirect: '/tools/mq-publish', alwaysShow: true,
     meta: { title: '应用工具', icon: 'tool', roles: adminOnly }, children: [
       { path: 'mq-publish', name: 'MQPublish', component: () => import('@/views/tools/MQPublish'), meta: { title: 'MQ 消息批量投递', icon: 'mq', roles: adminOnly }}
-    ]
-  },
-  {
-    path: '/database', component: Layout, name: 'Database', redirect: '/database/slow-queries', alwaysShow: true,
-    meta: { title: '数据库', icon: 'database', roles: adminOnly }, children: [
-      { path: 'slow-queries', name: 'SlowQueryDemo', component: () => import('@/views/database/SlowQueryDemo'), meta: { title: '慢 SQL 治理（Demo）', icon: 'mysql', roles: adminOnly }}
     ]
   },
   {

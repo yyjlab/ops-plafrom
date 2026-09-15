@@ -10,3 +10,5 @@ kubernetes==31.0.0
 huaweicloudsdkecs==3.1.187
 huaweicloudsdkces==3.1.180
 huaweicloudsdkswr==3.1.187
+huaweicloudsdklts==3.1.187
+sqlparse==0.5.3

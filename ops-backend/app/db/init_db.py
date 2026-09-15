@@ -23,7 +23,7 @@ def _seed_data(db: Session) -> None:
 
     default_roles = [
         ("system_admin", "系统管理员 - 拥有全部模块与操作权限"),
-        ("normal_user", "普通用户 - 可查看容器模块，并维护应用服务台账"),
+        ("normal_user", "普通用户 - 可查看容器与慢 SQL，并维护应用台账和慢 SQL 治理记录"),
     ]
     for name, desc in default_roles:
         role = db.query(Role).filter(Role.name == name).first()

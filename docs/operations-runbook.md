@@ -51,6 +51,20 @@ GET /health
 - 失败消息由用户重新提交，不自动重试；重新提交前避免包含已成功项。
 - 日志和工单中只记录消息序号、结果与脱敏错误，不复制消息正文。
 
+## LTS 慢 SQL
+
+- 每日任务应在 `02:00 Asia/Shanghai` 创建 `scheduled` 同步记录，窗口为前一日 `00:00:00` 至当日 `00:00:00`。
+- 页面“最后同步”来自 `slow_query_sync_run.finished_at`；SQL“最近出现”来自 RDS 日志发生时间，两者不能混用。
+- `normal_user` 可查看慢 SQL、同步记录并维护治理状态，只有 `system_admin` 可点击或调用立即同步接口。排查权限时应同时验证前端路由和后端 GET/PATCH/POST 返回，不能只看按钮是否显示。
+- 重叠同步按 `slow_query_event.source_key` 唯一键去重；同步记录中的“重复”表示已存在或同批重复日志，不能计入新增事件。当前调度器与同步锁均为进程内实现，生产后端保持单实例。
+- 同步失败先检查项目 ID、LTS 只读权限、日志组/流名称和 API 超时。每 500 条默认独立提交，失败前已提交的数据会保留；批次仍显示失败，可手动补拉重叠窗口，来源唯一键会自动去重。
+- 若日志出现 `StaleDataError` 且指向 `slow_query_fingerprint`，检查部署版本是否包含“事件 flush 后再清理孤立指纹”的修复；失败事务已回滚，升级后可直接补拉相同窗口，不要手工删除指纹。
+- `fetched/inserted/duplicate/skipped` 可用于判断日志格式变化：`skipped` 突增时应先获取脱敏样例更新解析器，不要直接扩大敏感日志落库范围。
+- 后端日志中的 `Slow-query DB batch committed` 表示一批事务已完成；可通过 `db_batch_size` 和逐批计数判断数据库写入压力，资源紧张时下调 `SLOW_QUERY_DB_BATCH_SIZE`，最低 100。
+- 30 天清理由成功同步事务执行；若长期无成功同步，事件可能暂时超过 30 天，需要先恢复同步再观察清理数量。
+- 原始慢 SQL 事件清理前，同步任务会固化已覆盖完整 7 天观察窗口的治理成效。`slow_query_governance_history` 和已有治理记录的指纹不参与 30 天清理；季度或年度统计应读取该历史表，不从已过期原始事件临时重算。
+- 项目组筛选的当前处理分布读取 `slow_query_fingerprint.project_group`，整改前后成效读取 `slow_query_governance_history.project_group`。部署项目组功能前先执行 `009_slow_query_project_group.sql`；历史空项目组保持“未分配项目组”，不要依据负责人批量猜测归属。
+
 ## 审计 IP
 
 平台使用可信反向代理提供的 `X-Forwarded-For` 首个合法地址；缺失时回退到直连地址。若看到容器网段 IP，对照 Nginx access log 和代理头配置，确认代理是否传递 `$remote_addr`，并检查后端是否可被不可信客户端绕过代理直连。

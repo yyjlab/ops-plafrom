@@ -1,0 +1,91 @@
+from sqlalchemy import BigInteger, Column, DateTime, Float, Index, Integer, String, Text, UniqueConstraint
+from sqlalchemy.dialects.mysql import DOUBLE, TINYINT
+
+from app.db.session import Base
+from app.models.base import AuditColumns
+
+
+class SlowQueryFingerprint(AuditColumns, Base):
+    __tablename__ = "slow_query_fingerprint"
+    __table_args__ = (UniqueConstraint("fingerprint", name="uk_slow_query_fingerprint"),)
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    fingerprint = Column(String(64), nullable=False, comment="实例、数据库和归一化 SQL 的 SHA-256")
+    instance_id = Column(String(128), nullable=False, default="", index=True, comment="RDS 实例 ID")
+    host = Column(String(128), nullable=False, default="", comment="RDS 主机")
+    database_name = Column(String(128), nullable=False, default="", index=True, comment="数据库名")
+    db_user = Column(String(128), nullable=False, default="", comment="数据库用户")
+    operation_type = Column(String(20), nullable=False, default="", comment="SQL 操作类型")
+    normalized_sql = Column(Text, nullable=False, comment="已移除字面量的 SQL 模板")
+    governance_status = Column(String(20), nullable=False, default="pending", index=True, comment="pending/processing/resolved/ignored")
+    owner = Column(String(100), nullable=False, default="", comment="治理负责人")
+    project_group = Column(String(100), nullable=False, default="", index=True, comment="治理项目组")
+    remark = Column(String(500), nullable=False, default="", comment="治理备注")
+    governance_updated_at = Column(DateTime, nullable=True, comment="治理状态最后更新时间")
+    first_seen_at = Column(DateTime, nullable=False, comment="首次出现时间")
+    last_seen_at = Column(DateTime, nullable=False, index=True, comment="最近出现时间")
+
+
+class SlowQueryEvent(AuditColumns, Base):
+    __tablename__ = "slow_query_event"
+    __table_args__ = (
+        UniqueConstraint("source_key", name="uk_slow_query_event_source"),
+        Index("idx_slow_query_event_fingerprint_time", "fingerprint_id", "occurred_at"),
+    )
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    fingerprint_id = Column(BigInteger, nullable=False, comment="慢 SQL 指纹主键")
+    source_key = Column(String(64), nullable=False, comment="LTS 日志事件唯一键")
+    source_line_num = Column(String(64), nullable=False, default="", comment="LTS 日志行号")
+    occurred_at = Column(DateTime, nullable=False, index=True, comment="北京时间发生时间")
+    query_time = Column(Float().with_variant(DOUBLE(), "mysql"), nullable=False, default=0, comment="查询耗时秒")
+    lock_time = Column(Float().with_variant(DOUBLE(), "mysql"), nullable=False, default=0, comment="锁等待秒")
+    rows_examined = Column(BigInteger, nullable=False, default=0, comment="扫描行数")
+    rows_sent = Column(BigInteger, nullable=False, default=0, comment="返回行数")
+    killed = Column(Integer().with_variant(TINYINT(), "mysql"), nullable=False, default=0, comment="是否被终止")
+
+
+class SlowQueryGovernanceHistory(AuditColumns, Base):
+    __tablename__ = "slow_query_governance_history"
+    __table_args__ = (
+        Index("idx_slow_query_governance_fingerprint_changed", "fingerprint_id", "changed_at"),
+        Index("idx_slow_query_governance_effect", "effect_status", "observation_window_end"),
+    )
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    fingerprint_id = Column(BigInteger, nullable=False, index=True, comment="慢 SQL 指纹主键")
+    status = Column(String(20), nullable=False, comment="本次治理状态")
+    owner = Column(String(100), nullable=False, default="", comment="本次治理负责人")
+    project_group = Column(String(100), nullable=False, default="", index=True, comment="本次治理项目组")
+    remark = Column(String(500), nullable=False, default="", comment="本次治理备注")
+    changed_at = Column(DateTime, nullable=False, index=True, comment="治理操作时间")
+    changed_by_name = Column(String(50), nullable=False, default="", comment="治理操作人")
+    baseline_window_start = Column(DateTime, nullable=True, comment="整改前对比窗口开始")
+    baseline_window_end = Column(DateTime, nullable=True, comment="整改前对比窗口结束")
+    baseline_event_count = Column(Integer, nullable=False, default=0, comment="整改前出现次数")
+    baseline_total_query_time = Column(Float().with_variant(DOUBLE(), "mysql"), nullable=False, default=0, comment="整改前累计耗时秒")
+    observation_window_end = Column(DateTime, nullable=True, comment="整改后观察窗口结束")
+    after_event_count = Column(Integer, nullable=False, default=0, comment="整改后出现次数")
+    after_total_query_time = Column(Float().with_variant(DOUBLE(), "mysql"), nullable=False, default=0, comment="整改后累计耗时秒")
+    effect_status = Column(String(20), nullable=False, default="", index=True, comment="observing/improved/recurring/reopened")
+    evaluated_at = Column(DateTime, nullable=True, comment="成效固化时间")
+
+
+class SlowQuerySyncRun(AuditColumns, Base):
+    __tablename__ = "slow_query_sync_run"
+    __table_args__ = (Index("idx_slow_query_sync_status_started", "status", "started_at"),)
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    trigger_type = Column(String(20), nullable=False, comment="scheduled/manual")
+    status = Column(String(20), nullable=False, default="running", comment="running/success/failed")
+    window_start = Column(DateTime, nullable=False, comment="北京时间同步窗口开始")
+    window_end = Column(DateTime, nullable=False, comment="北京时间同步窗口结束")
+    started_at = Column(DateTime, nullable=False, comment="开始时间")
+    finished_at = Column(DateTime, nullable=True, comment="完成时间")
+    fetched_count = Column(Integer, nullable=False, default=0, comment="LTS 返回数量")
+    inserted_count = Column(Integer, nullable=False, default=0, comment="新增事件数量")
+    duplicate_count = Column(Integer, nullable=False, default=0, comment="重复事件数量")
+    skipped_count = Column(Integer, nullable=False, default=0, comment="无法解析数量")
+    deleted_count = Column(Integer, nullable=False, default=0, comment="清理过期事件数量")
+    error_message = Column(String(1000), nullable=False, default="", comment="脱敏失败原因")
+    created_by_name = Column(String(50), nullable=False, default="", comment="手动同步发起人")

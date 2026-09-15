@@ -1,0 +1,769 @@
+import json
+import sys
+from datetime import datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+import unittest
+from unittest.mock import MagicMock, patch
+
+from fastapi import HTTPException
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from app.models.slow_query import SlowQueryEvent, SlowQueryFingerprint, SlowQueryGovernanceHistory, SlowQuerySyncRun
+from app.core.deps import require_slow_query_access, require_system_admin
+from app.services.slow_query_service import (
+    HuaweiLtsSlowQueryGateway,
+    SlowQueryReportService,
+    SlowQuerySyncService,
+    normalize_sql,
+    parse_lts_log,
+    previous_beijing_day,
+)
+
+
+class SlowQueryNormalizationSpec(unittest.TestCase):
+    def test_literal_values_and_in_list_lengths_share_one_template(self):
+        first = normalize_sql(
+            "select count(1) from device where id=123 and mobile='13800138000' and status in (1,2,3)"
+        )
+        second = normalize_sql(
+            "SELECT COUNT(1) FROM device WHERE id=999 AND mobile='13900000000' AND status IN (8,9)"
+        )
+
+        self.assertEqual(first, second)
+        self.assertNotIn("13800138000", first)
+        self.assertEqual(first, "SELECT COUNT(?) FROM device WHERE id = ? AND mobile = ? AND status IN (?)")
+
+    def test_comments_do_not_change_template(self):
+        self.assertEqual(
+            normalize_sql("SELECT * FROM orders WHERE id = 1 # request 123"),
+            normalize_sql("SELECT * FROM orders WHERE id = 2 # request 456"),
+        )
+
+
+class SlowQueryPermissionSpec(unittest.TestCase):
+    def test_normal_user_can_govern_but_cannot_start_manual_sync(self):
+        user = SimpleNamespace(roles=[SimpleNamespace(name="normal_user")])
+
+        self.assertIs(require_slow_query_access(user), user)
+        with self.assertRaises(HTTPException) as context:
+            require_system_admin(user)
+        self.assertEqual(context.exception.status_code, 403)
+
+
+class SlowQueryLogParsingSpec(unittest.TestCase):
+    def _log(self, database="storage", instance_id="rds-1"):
+        return {
+            "line_num": "1787709890859000000",
+            "content": json.dumps({
+                "content": {
+                    "query_time": 6.389,
+                    "command_text": "SELECT * FROM device WHERE id = 123 AND mobile = '13800138000'",
+                    "database": database,
+                    "host": "10.2.0.233",
+                    "instance_id": instance_id,
+                    "lock_time": 0.001,
+                    "operate_type": "SELECT",
+                    "rows_examined": 12133,
+                    "rows_sent": 1,
+                    "start_time": "2026-08-26T02:04:50.000",
+                    "user": "sysdb",
+                    "killed": 0,
+                }
+            }),
+        }
+
+    def test_rds_utc_start_time_is_stored_as_beijing_time(self):
+        event = parse_lts_log(self._log())
+
+        self.assertIsNotNone(event)
+        self.assertEqual(event["occurred_at"], datetime(2026, 8, 26, 10, 4, 50))
+        self.assertEqual(event["rows_examined"], 12133)
+        self.assertNotIn("13800138000", event["normalized_sql"])
+
+    def test_database_and_instance_are_part_of_fingerprint(self):
+        first = parse_lts_log(self._log(database="storage", instance_id="rds-1"))
+        second = parse_lts_log(self._log(database="orders", instance_id="rds-1"))
+        third = parse_lts_log(self._log(database="storage", instance_id="rds-2"))
+
+        self.assertNotEqual(first["fingerprint"], second["fingerprint"])
+        self.assertNotEqual(first["fingerprint"], third["fingerprint"])
+
+    def test_host_separates_fingerprints_when_instance_id_is_missing(self):
+        first_log = self._log(instance_id="")
+        second_log = self._log(instance_id="")
+        first_payload = json.loads(first_log["content"])
+        second_payload = json.loads(second_log["content"])
+        first_payload["content"]["host"] = "10.2.0.10"
+        second_payload["content"]["host"] = "10.2.0.11"
+        first_log["content"] = json.dumps(first_payload)
+        second_log["content"] = json.dumps(second_payload)
+
+        first = parse_lts_log(first_log)
+        second = parse_lts_log(second_log)
+
+        self.assertNotEqual(first["fingerprint"], second["fingerprint"])
+
+    def test_unparseable_or_missing_sql_is_skipped(self):
+        self.assertIsNone(parse_lts_log({"line_num": "1", "content": "not-json"}))
+        self.assertIsNone(parse_lts_log({"line_num": "1", "content": "{}"}))
+
+    def test_same_lts_event_has_stable_source_key(self):
+        self.assertEqual(parse_lts_log(self._log())["source_key"], parse_lts_log(self._log())["source_key"])
+
+    def test_same_log_from_different_streams_has_distinct_source_keys(self):
+        first = parse_lts_log(self._log(), "group/pro-stream")
+        second = parse_lts_log(self._log(), "group/mall-stream")
+
+        self.assertNotEqual(first["source_key"], second["source_key"])
+        self.assertEqual(first["legacy_source_key"], second["legacy_source_key"])
+
+
+class SlowQueryWindowSpec(unittest.TestCase):
+    def test_previous_day_is_a_beijing_calendar_day(self):
+        start, end = previous_beijing_day(datetime(2026, 9, 11, 2, 0, 0))
+
+        self.assertEqual(start, datetime(2026, 9, 10, 0, 0, 0))
+        self.assertEqual(end, datetime(2026, 9, 11, 0, 0, 0))
+
+    def test_governance_period_uses_calendar_quarter_or_year(self):
+        now = datetime(2026, 9, 14, 12)
+
+        self.assertEqual(SlowQueryReportService._governance_period_start("quarter", now), datetime(2026, 7, 1))
+        self.assertEqual(SlowQueryReportService._governance_period_start("year", now), datetime(2026, 1, 1))
+
+
+class HuaweiLtsPaginationSpec(unittest.TestCase):
+    def test_multi_stream_config_deduplicates_names_and_keeps_single_stream_fallback(self):
+        gateway = HuaweiLtsSlowQueryGateway()
+        with patch("app.services.slow_query_service.settings.huawei_lts_log_stream_names", "long-query-pro, long-query-mall-pro,long-query-pro"), patch(
+            "app.services.slow_query_service.settings.huawei_lts_log_stream_name", "legacy-stream"
+        ):
+            self.assertEqual(gateway._stream_names(), ["long-query-pro", "long-query-mall-pro"])
+        with patch("app.services.slow_query_service.settings.huawei_lts_log_stream_names", ""), patch(
+            "app.services.slow_query_service.settings.huawei_lts_log_stream_name", "legacy-stream"
+        ):
+            self.assertEqual(gateway._stream_names(), ["legacy-stream"])
+
+    def test_pages_forward_from_last_line_number(self):
+        responses = [
+            SimpleNamespace(logs=[SimpleNamespace(line_num="100"), SimpleNamespace(line_num="101")], is_query_complete=False),
+            SimpleNamespace(logs=[SimpleNamespace(line_num="102")], is_query_complete=True),
+        ]
+
+        class FakeClient:
+            def __init__(self):
+                self.requests = []
+
+            def list_logs(self, request):
+                self.requests.append(request)
+                return responses.pop(0)
+
+        client = FakeClient()
+        gateway = HuaweiLtsSlowQueryGateway()
+        with patch.object(gateway, "validate_settings"), patch.object(gateway, "_sdk", return_value=(client, None)), patch.object(gateway, "_resolve_streams", return_value=[("pro", "group", "stream")]), patch("app.services.slow_query_service.settings.huawei_lts_page_size", 2):
+            logs = gateway.list_logs(datetime(2026, 9, 10), datetime(2026, 9, 11))
+
+        self.assertEqual(len(logs), 3)
+        self.assertEqual(client.requests[0].body.search_type, "init")
+        self.assertIsNone(client.requests[0].body.line_num)
+        self.assertEqual(client.requests[1].body.search_type, "forwards")
+        self.assertEqual(client.requests[1].body.line_num, "101")
+
+    def test_pages_are_read_from_each_configured_log_stream(self):
+        responses = [
+            SimpleNamespace(logs=[SimpleNamespace(line_num="100")], is_query_complete=True),
+            SimpleNamespace(logs=[SimpleNamespace(line_num="100")], is_query_complete=True),
+        ]
+
+        class FakeClient:
+            def __init__(self):
+                self.requests = []
+
+            def list_logs(self, request):
+                self.requests.append(request)
+                return responses.pop(0)
+
+        client = FakeClient()
+        gateway = HuaweiLtsSlowQueryGateway()
+        with patch.object(gateway, "validate_settings"), patch.object(
+            gateway, "_sdk", return_value=(client, None)
+        ), patch.object(
+            gateway, "_resolve_streams", return_value=[("pro", "group", "pro-id"), ("mall", "group", "mall-id")]
+        ), patch("app.services.slow_query_service.settings.huawei_lts_page_size", 2):
+            logs = gateway.list_logs(datetime(2026, 9, 10), datetime(2026, 9, 11))
+
+        self.assertEqual(len(logs), 2)
+        self.assertEqual([request.log_stream_id for request in client.requests], ["pro-id", "mall-id"])
+
+
+class SlowQuerySyncTransactionSpec(unittest.TestCase):
+    def setUp(self):
+        self.engine = create_engine("sqlite:///:memory:")
+        statements = [
+            """CREATE TABLE slow_query_fingerprint (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, fingerprint VARCHAR(64) NOT NULL UNIQUE,
+                instance_id VARCHAR(128) NOT NULL DEFAULT '', host VARCHAR(128) NOT NULL DEFAULT '',
+                database_name VARCHAR(128) NOT NULL DEFAULT '', db_user VARCHAR(128) NOT NULL DEFAULT '',
+                operation_type VARCHAR(20) NOT NULL DEFAULT '', normalized_sql TEXT NOT NULL,
+                governance_status VARCHAR(20) NOT NULL DEFAULT 'pending', owner VARCHAR(100) NOT NULL DEFAULT '',
+                project_group VARCHAR(100) NOT NULL DEFAULT '', remark VARCHAR(500) NOT NULL DEFAULT '', governance_updated_at DATETIME,
+                first_seen_at DATETIME NOT NULL, last_seen_at DATETIME NOT NULL,
+                create_user BIGINT, create_time DATETIME DEFAULT CURRENT_TIMESTAMP,
+                update_user BIGINT, update_time DATETIME DEFAULT CURRENT_TIMESTAMP
+            )""",
+            """CREATE TABLE slow_query_event (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, fingerprint_id BIGINT NOT NULL,
+                source_key VARCHAR(64) NOT NULL UNIQUE, source_line_num VARCHAR(64) NOT NULL DEFAULT '',
+                occurred_at DATETIME NOT NULL, query_time DOUBLE NOT NULL DEFAULT 0,
+                lock_time DOUBLE NOT NULL DEFAULT 0, rows_examined BIGINT NOT NULL DEFAULT 0,
+                rows_sent BIGINT NOT NULL DEFAULT 0, killed INTEGER NOT NULL DEFAULT 0,
+                create_user BIGINT, create_time DATETIME DEFAULT CURRENT_TIMESTAMP,
+                update_user BIGINT, update_time DATETIME DEFAULT CURRENT_TIMESTAMP
+            )""",
+            """CREATE TABLE slow_query_sync_run (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, trigger_type VARCHAR(20) NOT NULL,
+                status VARCHAR(20) NOT NULL DEFAULT 'running', window_start DATETIME NOT NULL,
+                window_end DATETIME NOT NULL, started_at DATETIME NOT NULL, finished_at DATETIME,
+                fetched_count INTEGER NOT NULL DEFAULT 0, inserted_count INTEGER NOT NULL DEFAULT 0,
+                duplicate_count INTEGER NOT NULL DEFAULT 0, skipped_count INTEGER NOT NULL DEFAULT 0,
+                deleted_count INTEGER NOT NULL DEFAULT 0, error_message VARCHAR(1000) NOT NULL DEFAULT '',
+                created_by_name VARCHAR(50) NOT NULL DEFAULT '', create_user BIGINT,
+                create_time DATETIME DEFAULT CURRENT_TIMESTAMP, update_user BIGINT,
+                update_time DATETIME DEFAULT CURRENT_TIMESTAMP
+            )""",
+            """CREATE TABLE slow_query_governance_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, fingerprint_id BIGINT NOT NULL,
+                status VARCHAR(20) NOT NULL, owner VARCHAR(100) NOT NULL DEFAULT '',
+                project_group VARCHAR(100) NOT NULL DEFAULT '', remark VARCHAR(500) NOT NULL DEFAULT '', changed_at DATETIME NOT NULL,
+                changed_by_name VARCHAR(50) NOT NULL DEFAULT '', baseline_window_start DATETIME,
+                baseline_window_end DATETIME, baseline_event_count INTEGER NOT NULL DEFAULT 0,
+                baseline_total_query_time DOUBLE NOT NULL DEFAULT 0, observation_window_end DATETIME,
+                after_event_count INTEGER NOT NULL DEFAULT 0, after_total_query_time DOUBLE NOT NULL DEFAULT 0,
+                effect_status VARCHAR(20) NOT NULL DEFAULT '', evaluated_at DATETIME,
+                create_user BIGINT, create_time DATETIME DEFAULT CURRENT_TIMESTAMP,
+                update_user BIGINT, update_time DATETIME DEFAULT CURRENT_TIMESTAMP
+            )""",
+        ]
+        with self.engine.begin() as connection:
+            for statement in statements:
+                connection.exec_driver_sql(statement)
+        self.Session = sessionmaker(bind=self.engine)
+
+    def tearDown(self):
+        self.engine.dispose()
+
+    def _create_run(self, now):
+        with self.Session() as db:
+            run = SlowQuerySyncRun(
+                trigger_type="manual",
+                status="running",
+                window_start=datetime(2026, 8, 26, 10, 0),
+                window_end=datetime(2026, 8, 26, 10, 30),
+                started_at=now,
+                created_by_name="tester",
+            )
+            db.add(run)
+            db.commit()
+            return run.id
+
+    @staticmethod
+    def _logs(count, unique_sql=False):
+        logs = []
+        for index in range(count):
+            log = SlowQueryLogParsingSpec()._log()
+            log["line_num"] = str(1787709890859000000 + index)
+            if unique_sql:
+                payload = json.loads(log["content"])
+                payload["content"]["command_text"] = f"SELECT * FROM device_{index} WHERE id = 123"
+                log["content"] = json.dumps(payload)
+            logs.append(log)
+        return logs
+
+    def test_new_event_is_flushed_before_orphan_fingerprint_cleanup(self):
+        now = datetime(2026, 9, 14, 11, 20)
+        run_id = self._create_run(now)
+
+        gateway = SimpleNamespace(iter_log_pages=lambda *_: [self._logs(1)])
+        service = SlowQuerySyncService(gateway=gateway)
+        with patch("app.services.slow_query_service.SessionLocal", self.Session), patch(
+            "app.services.slow_query_service.beijing_now", return_value=now
+        ):
+            service._execute(run_id)
+
+        with self.Session() as db:
+            run = db.query(SlowQuerySyncRun).filter(SlowQuerySyncRun.id == run_id).one()
+            self.assertEqual(run.status, "success")
+            self.assertEqual(run.inserted_count, 1)
+            self.assertEqual(db.query(SlowQueryFingerprint).count(), 1)
+            self.assertEqual(db.query(SlowQueryEvent).count(), 1)
+
+    def test_large_page_is_committed_in_bounded_batches(self):
+        now = datetime(2026, 9, 14, 11, 20)
+        run_id = self._create_run(now)
+        service = SlowQuerySyncService(
+            gateway=SimpleNamespace(iter_log_pages=lambda *_: [self._logs(5, unique_sql=True)])
+        )
+
+        with patch("app.services.slow_query_service.SessionLocal", self.Session), patch(
+            "app.services.slow_query_service.beijing_now", return_value=now
+        ), patch("app.services.slow_query_service.settings.slow_query_db_batch_size", 2), patch.object(
+            service, "_persist_batch", wraps=service._persist_batch
+        ) as persist_batch:
+            service._execute(run_id)
+
+        self.assertEqual([len(call.args[1]) for call in persist_batch.call_args_list], [2, 2, 1])
+        with self.Session() as db:
+            run = db.query(SlowQuerySyncRun).filter(SlowQuerySyncRun.id == run_id).one()
+            self.assertEqual(run.status, "success")
+            self.assertEqual(run.fetched_count, 5)
+            self.assertEqual(run.inserted_count, 5)
+            self.assertEqual(db.query(SlowQueryFingerprint).count(), 5)
+            self.assertEqual(db.query(SlowQueryEvent).count(), 5)
+
+    def test_duplicate_event_in_same_batch_is_inserted_once(self):
+        now = datetime(2026, 9, 14, 11, 20)
+        run_id = self._create_run(now)
+        log = self._logs(1)[0]
+        service = SlowQuerySyncService(gateway=SimpleNamespace(iter_log_pages=lambda *_: [[log, dict(log)]]))
+
+        with patch("app.services.slow_query_service.SessionLocal", self.Session), patch(
+            "app.services.slow_query_service.beijing_now", return_value=now
+        ):
+            service._execute(run_id)
+
+        with self.Session() as db:
+            run = db.query(SlowQuerySyncRun).filter(SlowQuerySyncRun.id == run_id).one()
+            self.assertEqual(run.status, "success")
+            self.assertEqual(run.inserted_count, 1)
+            self.assertEqual(run.duplicate_count, 1)
+            self.assertEqual(db.query(SlowQueryEvent).count(), 1)
+
+    def test_same_log_from_two_streams_is_not_cross_stream_deduplicated(self):
+        now = datetime(2026, 9, 14, 11, 20)
+        run_id = self._create_run(now)
+        log = self._logs(1)[0]
+        pro_event = parse_lts_log(log, "group/pro-id")
+        mall_event = parse_lts_log(log, "group/mall-id")
+        mall_event.pop("legacy_source_key")
+        service = SlowQuerySyncService(gateway=SimpleNamespace())
+
+        with patch("app.services.slow_query_service.SessionLocal", self.Session):
+            inserted, duplicates = service._persist_batch(run_id, [pro_event, mall_event])
+
+        self.assertEqual((inserted, duplicates), (2, 0))
+        with self.Session() as db:
+            self.assertEqual(db.query(SlowQueryEvent).count(), 2)
+
+    def test_legacy_pro_stream_key_prevents_one_time_replay_after_upgrade(self):
+        now = datetime(2026, 9, 14, 11, 20)
+        run_id = self._create_run(now)
+        log = self._logs(1)[0]
+        legacy_event = parse_lts_log(log)
+        upgraded_event = parse_lts_log(log, "group/pro-id")
+        service = SlowQuerySyncService(gateway=SimpleNamespace())
+
+        with patch("app.services.slow_query_service.SessionLocal", self.Session):
+            first_inserted, first_duplicates = service._persist_batch(run_id, [legacy_event])
+            inserted, duplicates = service._persist_batch(run_id, [upgraded_event])
+
+        self.assertEqual((first_inserted, first_duplicates), (1, 0))
+        self.assertEqual((inserted, duplicates), (0, 1))
+        with self.Session() as db:
+            self.assertEqual(db.query(SlowQueryEvent).count(), 1)
+
+    def test_retry_after_batch_failure_keeps_progress_and_deduplicates(self):
+        now = datetime(2026, 9, 14, 11, 20)
+        logs = self._logs(5)
+        failed_run_id = self._create_run(now)
+        service = SlowQuerySyncService(gateway=SimpleNamespace(iter_log_pages=lambda *_: [logs]))
+        persist_batch = service._persist_batch
+        calls = 0
+
+        def fail_second_batch(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise RuntimeError("simulated batch failure")
+            return persist_batch(*args, **kwargs)
+
+        with patch("app.services.slow_query_service.SessionLocal", self.Session), patch(
+            "app.services.slow_query_service.beijing_now", return_value=now
+        ), patch("app.services.slow_query_service.settings.slow_query_db_batch_size", 2), patch.object(
+            service, "_persist_batch", side_effect=fail_second_batch
+        ):
+            with self.assertLogs("app.services.slow_query_service", level="ERROR"):
+                service._execute(failed_run_id)
+
+        with self.Session() as db:
+            failed_run = db.query(SlowQuerySyncRun).filter(SlowQuerySyncRun.id == failed_run_id).one()
+            self.assertEqual(failed_run.status, "failed")
+            self.assertEqual(failed_run.inserted_count, 2)
+            self.assertEqual(db.query(SlowQueryEvent).count(), 2)
+
+        retry_run_id = self._create_run(now)
+        retry_service = SlowQuerySyncService(gateway=SimpleNamespace(iter_log_pages=lambda *_: [logs]))
+        with patch("app.services.slow_query_service.SessionLocal", self.Session), patch(
+            "app.services.slow_query_service.beijing_now", return_value=now
+        ), patch("app.services.slow_query_service.settings.slow_query_db_batch_size", 2):
+            retry_service._execute(retry_run_id)
+
+        with self.Session() as db:
+            retry_run = db.query(SlowQuerySyncRun).filter(SlowQuerySyncRun.id == retry_run_id).one()
+            self.assertEqual(retry_run.status, "success")
+            self.assertEqual(retry_run.inserted_count, 3)
+            self.assertEqual(retry_run.duplicate_count, 2)
+            self.assertEqual(db.query(SlowQueryEvent).count(), 5)
+
+    def test_governance_summary_groups_owners_and_compares_resolved_sql(self):
+        now = datetime(2026, 9, 14, 12, 0)
+        resolved_at = datetime(2026, 9, 10, 12, 0)
+        with self.Session() as db:
+            resolved = SlowQueryFingerprint(
+                fingerprint="a" * 64, database_name="orders", normalized_sql="SELECT * FROM orders WHERE id = ?",
+                governance_status="resolved", owner="alice", project_group="交易组", first_seen_at=datetime(2026, 9, 9),
+                last_seen_at=datetime(2026, 9, 11), governance_updated_at=resolved_at,
+            )
+            pending = SlowQueryFingerprint(
+                fingerprint="b" * 64, database_name="orders", normalized_sql="SELECT * FROM items WHERE id = ?",
+                governance_status="pending", owner="", first_seen_at=datetime(2026, 9, 13),
+                last_seen_at=datetime(2026, 9, 13),
+            )
+            db.add_all([resolved, pending])
+            db.flush()
+            db.add_all([
+                SlowQueryEvent(fingerprint_id=resolved.id, source_key="before", occurred_at=datetime(2026, 9, 9, 12), query_time=10),
+                SlowQueryEvent(fingerprint_id=resolved.id, source_key="after", occurred_at=datetime(2026, 9, 11, 12), query_time=10),
+                SlowQueryEvent(fingerprint_id=pending.id, source_key="pending", occurred_at=datetime(2026, 9, 13, 12), query_time=5),
+            ])
+            db.add(SlowQueryGovernanceHistory(
+                fingerprint_id=resolved.id, status="resolved", owner="alice", project_group="交易组", changed_at=resolved_at,
+                baseline_window_start=resolved_at - timedelta(days=7), baseline_window_end=resolved_at,
+                baseline_event_count=1, baseline_total_query_time=10,
+                observation_window_end=resolved_at + timedelta(days=7), effect_status="observing",
+            ))
+            db.commit()
+
+        with patch("app.services.slow_query_service.SessionLocal", self.Session), patch(
+            "app.services.slow_query_service.beijing_now", return_value=now
+        ):
+            result = SlowQueryReportService().governance_summary("quarter")
+            group_result = SlowQueryReportService().governance_summary(
+                "quarter", project_group="交易组"
+            )
+
+        self.assertEqual(result["summary"]["pending"], 1)
+        self.assertEqual(result["summary"]["resolved"], 1)
+        self.assertEqual(result["summary"]["unassigned_count"], 1)
+        self.assertEqual(result["summary"]["observing_count"], 1)
+        self.assertEqual(result["summary"]["recurring_count"], 0)
+        self.assertEqual(result["summary"]["completed_count"], 0)
+        self.assertEqual(
+            {item["project_group"]: item["total"] for item in result["groups"]},
+            {"未分配项目组": 1, "交易组": 1},
+        )
+        self.assertEqual(result["owners"][0]["owner"], "未分配")
+        self.assertEqual(result["effects"][0]["before_event_count"], 1)
+        self.assertEqual(result["effects"][0]["after_event_count"], 1)
+        self.assertEqual(result["effects"][0]["effect_status"], "observing")
+        self.assertEqual(group_result["summary"]["pending"], 0)
+        self.assertEqual(group_result["summary"]["resolved"], 1)
+        self.assertEqual(group_result["summary"]["completed_count"], 0)
+        self.assertEqual(group_result["effects"][0]["project_group"], "交易组")
+
+    def test_completed_governance_effect_survives_raw_event_cleanup(self):
+        resolved_at = datetime(2026, 8, 1, 12)
+        now = datetime(2026, 9, 14, 12)
+        with self.Session() as db:
+            fingerprint = SlowQueryFingerprint(
+                fingerprint="c" * 64, database_name="orders", normalized_sql="SELECT COUNT(?) FROM orders",
+                governance_status="resolved", owner="alice", governance_updated_at=resolved_at,
+                first_seen_at=resolved_at - timedelta(days=1), last_seen_at=resolved_at + timedelta(days=1),
+            )
+            db.add(fingerprint)
+            db.flush()
+            db.add(SlowQueryEvent(
+                fingerprint_id=fingerprint.id, source_key="old", occurred_at=resolved_at + timedelta(days=1), query_time=8
+            ))
+            db.add(SlowQueryGovernanceHistory(
+                fingerprint_id=fingerprint.id, status="resolved", owner="alice", changed_at=resolved_at,
+                baseline_window_start=resolved_at - timedelta(days=7), baseline_window_end=resolved_at,
+                baseline_event_count=3, baseline_total_query_time=30,
+                observation_window_end=resolved_at + timedelta(days=7), after_event_count=1,
+                after_total_query_time=8, effect_status="improved", evaluated_at=resolved_at + timedelta(days=8),
+            ))
+            db.commit()
+
+        with self.Session() as db, patch("app.services.slow_query_service.settings.slow_query_retention_days", 30):
+            deleted = SlowQuerySyncService()._cleanup(db, now)
+            db.commit()
+            self.assertEqual(deleted, 1)
+            self.assertEqual(db.query(SlowQueryEvent).count(), 0)
+            self.assertEqual(db.query(SlowQueryFingerprint).count(), 1)
+            self.assertEqual(db.query(SlowQueryGovernanceHistory).count(), 1)
+
+    def test_effect_is_finalized_only_after_sync_covers_observation_window(self):
+        changed_at = datetime(2026, 9, 1, 12)
+        observation_end = changed_at + timedelta(days=7)
+        with self.Session() as db:
+            fingerprint = SlowQueryFingerprint(
+                fingerprint="d" * 64, database_name="orders", normalized_sql="SELECT * FROM orders",
+                governance_status="resolved", owner="alice", governance_updated_at=changed_at,
+                first_seen_at=changed_at - timedelta(days=1), last_seen_at=changed_at + timedelta(days=1),
+            )
+            db.add(fingerprint)
+            db.flush()
+            db.add(SlowQueryEvent(
+                fingerprint_id=fingerprint.id, source_key="observed", occurred_at=changed_at + timedelta(days=1), query_time=2
+            ))
+            history = SlowQueryGovernanceHistory(
+                fingerprint_id=fingerprint.id, status="resolved", owner="alice", changed_at=changed_at,
+                baseline_window_start=changed_at - timedelta(days=7), baseline_window_end=changed_at,
+                baseline_event_count=7, baseline_total_query_time=70,
+                observation_window_end=observation_end, effect_status="observing",
+            )
+            db.add(history)
+            db.commit()
+            history_id = history.id
+
+        with self.Session() as db:
+            self.assertEqual(SlowQuerySyncService()._finalize_governance_effects(
+                db, observation_end - timedelta(seconds=1), observation_end
+            ), 0)
+            self.assertEqual(SlowQuerySyncService()._finalize_governance_effects(
+                db, observation_end, observation_end,
+                (observation_end - timedelta(minutes=30), observation_end),
+            ), 0)
+            self.assertEqual(SlowQuerySyncService()._finalize_governance_effects(
+                db, observation_end, observation_end, (changed_at, observation_end)
+            ), 1)
+            db.commit()
+            history = db.query(SlowQueryGovernanceHistory).filter(
+                SlowQueryGovernanceHistory.id == history_id
+            ).one()
+            self.assertEqual(history.after_event_count, 1)
+            self.assertEqual(history.after_total_query_time, 2)
+            self.assertEqual(history.effect_status, "improved")
+
+    def test_resolving_sql_appends_governance_history_with_frozen_baseline(self):
+        now = datetime(2026, 9, 14, 12)
+        with self.Session() as db:
+            fingerprint = SlowQueryFingerprint(
+                fingerprint="e" * 64, database_name="orders", normalized_sql="SELECT * FROM payments",
+                first_seen_at=now - timedelta(days=2), last_seen_at=now - timedelta(hours=1),
+            )
+            db.add(fingerprint)
+            db.flush()
+            db.add(SlowQueryEvent(
+                fingerprint_id=fingerprint.id, source_key="baseline", occurred_at=now - timedelta(hours=1), query_time=12
+            ))
+            db.commit()
+            fingerprint_id = fingerprint.id
+
+        with patch("app.services.slow_query_service.SessionLocal", self.Session), patch(
+            "app.services.slow_query_service.beijing_now", return_value=now
+        ):
+            SlowQueryReportService().update_governance(
+                fingerprint_id, "resolved", "alice", "index added", 7, "admin", project_group="支付组"
+            )
+
+        with self.Session() as db:
+            fingerprint = db.query(SlowQueryFingerprint).filter(SlowQueryFingerprint.id == fingerprint_id).one()
+            history = db.query(SlowQueryGovernanceHistory).filter(
+                SlowQueryGovernanceHistory.fingerprint_id == fingerprint_id
+            ).one()
+            self.assertEqual(fingerprint.governance_updated_at, now)
+            self.assertEqual(fingerprint.project_group, "支付组")
+            self.assertEqual(history.changed_by_name, "admin")
+            self.assertEqual(history.project_group, "支付组")
+            self.assertEqual(history.baseline_event_count, 1)
+            self.assertEqual(history.baseline_total_query_time, 12)
+            self.assertEqual(history.effect_status, "observing")
+
+    def test_editing_resolved_metadata_does_not_create_another_effect_cycle(self):
+        now = datetime(2026, 9, 14, 12)
+        with self.Session() as db:
+            fingerprint = SlowQueryFingerprint(
+                fingerprint="f" * 64, database_name="orders", normalized_sql="SELECT * FROM payments",
+                first_seen_at=now - timedelta(days=2), last_seen_at=now - timedelta(hours=1),
+            )
+            db.add(fingerprint)
+            db.commit()
+            fingerprint_id = fingerprint.id
+
+        service = SlowQueryReportService()
+        with patch("app.services.slow_query_service.SessionLocal", self.Session), patch(
+            "app.services.slow_query_service.beijing_now", return_value=now
+        ):
+            service.update_governance(
+                fingerprint_id, "resolved", "alice", "index added", 7, "alice", project_group="支付组"
+            )
+            service.update_governance(
+                fingerprint_id, "resolved", "alice", "ticket linked", 7, "alice", project_group="支付组"
+            )
+            result = service.governance_summary("quarter", owner="alice", project_group="支付组")
+
+        with self.Session() as db:
+            histories = db.query(SlowQueryGovernanceHistory).filter(
+                SlowQueryGovernanceHistory.fingerprint_id == fingerprint_id
+            ).order_by(SlowQueryGovernanceHistory.id).all()
+            self.assertEqual(len(histories), 2)
+            self.assertEqual(histories[0].effect_status, "observing")
+            self.assertEqual(histories[1].effect_status, "")
+        self.assertEqual(result["summary"]["completed_count"], 0)
+        self.assertEqual(len(result["effects"]), 1)
+
+    def test_reopening_sql_invalidates_unfinished_observation_cycle(self):
+        resolved_at = datetime(2026, 9, 10, 12)
+        reopened_at = datetime(2026, 9, 11, 12)
+        with self.Session() as db:
+            fingerprint = SlowQueryFingerprint(
+                fingerprint="7" * 64, database_name="orders", normalized_sql="SELECT * FROM orders",
+                governance_status="resolved", owner="alice", project_group="交易组",
+                first_seen_at=resolved_at - timedelta(days=1), last_seen_at=resolved_at,
+                governance_updated_at=resolved_at,
+            )
+            db.add(fingerprint)
+            db.flush()
+            db.add(SlowQueryGovernanceHistory(
+                fingerprint_id=fingerprint.id, status="resolved", owner="alice", project_group="交易组",
+                changed_at=resolved_at, baseline_window_start=resolved_at - timedelta(days=7),
+                baseline_window_end=resolved_at, observation_window_end=resolved_at + timedelta(days=7),
+                effect_status="observing",
+            ))
+            db.commit()
+            fingerprint_id = fingerprint.id
+
+        with patch("app.services.slow_query_service.SessionLocal", self.Session), patch(
+            "app.services.slow_query_service.beijing_now", return_value=reopened_at
+        ):
+            service = SlowQueryReportService()
+            service.update_governance(
+                fingerprint_id, "processing", "alice", "发现仍有慢查询", 7, "alice", project_group="交易组"
+            )
+            summary = service.governance_summary("quarter", project_group="交易组")
+
+        with self.Session() as db:
+            histories = db.query(SlowQueryGovernanceHistory).filter(
+                SlowQueryGovernanceHistory.fingerprint_id == fingerprint_id
+            ).order_by(SlowQueryGovernanceHistory.id).all()
+            self.assertEqual(histories[0].effect_status, "reopened")
+            self.assertEqual(histories[0].evaluated_at, reopened_at)
+            self.assertEqual(histories[1].status, "processing")
+        self.assertEqual(summary["summary"]["completed_count"], 0)
+        self.assertEqual(summary["summary"]["observing_count"], 0)
+        self.assertEqual(summary["effects_total"], 0)
+
+    def test_detail_returns_only_five_latest_events(self):
+        now = datetime(2026, 9, 14, 12)
+        with self.Session() as db:
+            fingerprint = SlowQueryFingerprint(
+                fingerprint="9" * 64, database_name="orders", normalized_sql="SELECT * FROM orders",
+                first_seen_at=now - timedelta(hours=6), last_seen_at=now,
+            )
+            db.add(fingerprint)
+            db.flush()
+            db.add_all([
+                SlowQueryEvent(
+                    fingerprint_id=fingerprint.id, source_key=f"recent-{index}",
+                    occurred_at=now - timedelta(minutes=index), query_time=index + 1,
+                ) for index in range(6)
+            ])
+            db.commit()
+            fingerprint_id = fingerprint.id
+
+        with patch("app.services.slow_query_service.SessionLocal", self.Session), patch(
+            "app.services.slow_query_service.beijing_now", return_value=now
+        ):
+            detail = SlowQueryReportService().detail(fingerprint_id, 7)
+
+        self.assertEqual(len(detail["events"]), 5)
+        self.assertEqual(detail["events"][0]["query_time"], 1)
+
+    def test_list_can_filter_and_rank_by_active_days(self):
+        now = datetime(2026, 9, 14, 12)
+        with self.Session() as db:
+            recurring = SlowQueryFingerprint(
+                fingerprint="1" * 64, database_name="orders", normalized_sql="SELECT * FROM orders",
+                first_seen_at=now - timedelta(days=4), last_seen_at=now,
+            )
+            occasional = SlowQueryFingerprint(
+                fingerprint="2" * 64, database_name="orders", normalized_sql="SELECT * FROM payments",
+                first_seen_at=now, last_seen_at=now,
+            )
+            db.add_all([recurring, occasional])
+            db.flush()
+            db.add_all([
+                SlowQueryEvent(
+                    fingerprint_id=recurring.id, source_key=f"recurring-{day}",
+                    occurred_at=now - timedelta(days=day), query_time=3,
+                ) for day in (0, 1, 2)
+            ] + [SlowQueryEvent(
+                fingerprint_id=occasional.id, source_key="occasional-0", occurred_at=now, query_time=30,
+            )])
+            db.commit()
+
+        with patch("app.services.slow_query_service.SessionLocal", self.Session), patch(
+            "app.services.slow_query_service.beijing_now", return_value=now
+        ):
+            result = SlowQueryReportService().list_fingerprints(
+                days=7, page=1, page_size=10, active_days_min=2, rank_by="active_days"
+            )
+
+        self.assertEqual(result["total"], 1)
+        self.assertEqual(result["items"][0]["normalized_sql"], "SELECT * FROM orders")
+        self.assertEqual(result["items"][0]["active_days"], 3)
+
+
+class SlowQueryLockSpec(unittest.TestCase):
+    def test_manual_sync_is_rejected_before_creating_run_when_lock_is_held(self):
+        lock = MagicMock()
+        lock.acquire.return_value = False
+        gateway = SimpleNamespace(validate_settings=lambda: None)
+        service = SlowQuerySyncService(gateway=gateway)
+
+        with patch("app.services.slow_query_service._sync_lock", lock), patch.object(
+            service, "_create_run"
+        ) as create_run:
+            with self.assertRaisesRegex(RuntimeError, "正在执行"):
+                service.start_manual(1, "admin")
+
+        create_run.assert_not_called()
+
+    def test_manual_sync_window_comes_from_server_setting(self):
+        lock = MagicMock()
+        lock.acquire.return_value = True
+        gateway = SimpleNamespace(validate_settings=lambda: None)
+        service = SlowQuerySyncService(gateway=gateway)
+        now = datetime(2026, 9, 15, 10)
+
+        with patch("app.services.slow_query_service._sync_lock", lock), patch(
+            "app.services.slow_query_service.beijing_now", return_value=now
+        ), patch("app.services.slow_query_service.settings.slow_query_manual_sync_minutes", 180), patch.object(
+            service, "_create_run", return_value=1
+        ) as create_run, patch("app.services.slow_query_service.threading.Thread") as thread:
+            service.start_manual(1, "admin")
+
+        create_run.assert_called_once_with("manual", now - timedelta(minutes=180), now, 1, "admin")
+        thread.return_value.start.assert_called_once()
+
+    def test_scheduled_caller_does_not_release_lock_after_execute_takes_ownership(self):
+        lock = MagicMock()
+        lock.acquire.return_value = True
+        gateway = SimpleNamespace(validate_settings=lambda: None)
+        service = SlowQuerySyncService(gateway=gateway)
+
+        with patch("app.services.slow_query_service._sync_lock", lock), patch.object(
+            service, "_create_run", return_value=1
+        ), patch.object(service, "_execute", side_effect=RuntimeError("failed")):
+            with self.assertRaises(RuntimeError):
+                service.sync_previous_day()
+
+        lock.release.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
