@@ -42,13 +42,19 @@ class ApplicationServiceDatabaseSpec(unittest.TestCase):
         with self.assertRaises(ValidationError):
             ApplicationServiceCreate(service_name="recovery-market", databases=["a" * 129])
 
-    def test_active_service_database_conflict_is_detected(self):
+    def test_database_can_be_shared_only_within_the_same_project_group(self):
         with self.Session() as db:
-            db.add(Application(name="recovery-market", database_names="market,bid"))
+            db.add(Application(
+                name="recovery-market", project_group="处置组", database_names="market,bid"
+            ))
             db.commit()
-            message = _duplicate_database_message(db, ["bid"])
-            self.assertEqual(message, "数据库 bid 已关联服务“recovery-market”")
-            self.assertIsNone(_duplicate_database_message(db, ["bid"], excluded_id=1))
+            self.assertIsNone(_duplicate_database_message(db, ["bid"], "处置组"))
+            message = _duplicate_database_message(db, ["bid"], "回收组")
+            self.assertEqual(
+                message,
+                "数据库 bid 已关联服务“recovery-market”（项目组：处置组），不能关联到项目组“回收组”",
+            )
+            self.assertIsNone(_duplicate_database_message(db, ["bid"], "处置组", excluded_id=1))
 
 
 if __name__ == "__main__":

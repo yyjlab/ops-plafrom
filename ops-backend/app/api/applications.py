@@ -30,6 +30,7 @@ def _split_database_names(value: str | None) -> list[str]:
 def _duplicate_database_message(
     db: Session,
     database_names: list[str],
+    project_group: str,
     excluded_id: int | None = None,
 ) -> str | None:
     if not database_names:
@@ -38,10 +39,15 @@ def _duplicate_database_message(
     if excluded_id is not None:
         query = query.filter(Application.id != excluded_id)
     wanted = set(database_names)
+    target_group = project_group.strip()
     for item in query.all():
         duplicates = sorted(wanted.intersection(_split_database_names(item.database_names)))
-        if duplicates:
-            return f"数据库 {', '.join(duplicates)} 已关联服务“{item.name}”"
+        existing_group = (item.project_group or "").strip()
+        if duplicates and existing_group != target_group:
+            return (
+                f"数据库 {', '.join(duplicates)} 已关联服务“{item.name}”"
+                f"（项目组：{existing_group or '未分配'}），不能关联到项目组“{target_group or '未分配'}”"
+            )
     return None
 
 
@@ -287,7 +293,7 @@ def create_application_service(data: ApplicationServiceCreate, db: Session = Dep
     try:
         if db.query(Application).filter(Application.name == service_name, Application.is_deleted == 0).first():
             return ApiResponse.error("服务名称已存在")
-        duplicate_message = _duplicate_database_message(db, data.databases)
+        duplicate_message = _duplicate_database_message(db, data.databases, data.project_group)
         if duplicate_message:
             return ApiResponse.error(duplicate_message)
         item = Application(create_user=current_user.id, update_user=current_user.id)
@@ -315,7 +321,9 @@ def update_application_service(application_id: int, data: ApplicationServiceUpda
         service_name = data.service_name.strip()
         if db.query(Application).filter(Application.id != application_id, Application.name == service_name, Application.is_deleted == 0).first():
             return ApiResponse.error("服务名称已存在")
-        duplicate_message = _duplicate_database_message(db, data.databases, excluded_id=application_id)
+        duplicate_message = _duplicate_database_message(
+            db, data.databases, data.project_group, excluded_id=application_id
+        )
         if duplicate_message:
             return ApiResponse.error(duplicate_message)
         _apply_service_data(item, data)
