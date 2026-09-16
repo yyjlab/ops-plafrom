@@ -10,3 +10,11 @@ export const getSlowQueryDetail = (id, params) => request({ url: `/api/v1/databa
 export const updateSlowQueryGovernance = (id, data) => request({ url: `/api/v1/database/slow-queries/${id}/governance`, method: 'patch', data })
 export const getSlowQuerySyncRuns = params => request({ url: '/api/v1/database/slow-queries/sync-runs', method: 'get', params })
 export const startSlowQuerySync = data => request({ url: '/api/v1/database/slow-queries/sync-runs', method: 'post', data })
+export const createSlowQueryExportRun = data => request({ url: '/api/v1/database/slow-queries/export-runs', method: 'post', data })
+export const getSlowQueryExportRuns = params => request({ url: '/api/v1/database/slow-queries/export-runs', method: 'get', params })
+export const downloadSlowQueryExportRun = id => request({
+  url: `/api/v1/database/slow-queries/export-runs/${id}/download`,
+  method: 'get',
+  responseType: 'blob',
+  rawResponse: true
+})

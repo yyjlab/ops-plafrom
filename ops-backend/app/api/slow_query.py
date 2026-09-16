@@ -1,10 +1,11 @@
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import FileResponse
 
 from app.core.config import settings
 from app.core.deps import require_slow_query_access, require_system_admin
 from app.schemas.common import ApiResponse
-from app.schemas.slow_query import SlowQueryGovernanceUpdate, SlowQueryManualSyncRequest
-from app.services.slow_query_service import SlowQueryReportService, SlowQuerySyncService
+from app.schemas.slow_query import SlowQueryExportRequest, SlowQueryGovernanceUpdate, SlowQueryManualSyncRequest
+from app.services.slow_query_service import SlowQueryExportService, SlowQueryReportService, SlowQuerySyncService
 
 router = APIRouter(prefix="/api/v1/database/slow-queries", tags=["数据库 - 慢 SQL"])
 
@@ -117,6 +118,41 @@ def start_sync(
         )
     except (ValueError, RuntimeError) as exc:
         return ApiResponse.error(str(exc))
+
+
+@router.post("/export-runs")
+def start_export(
+    data: SlowQueryExportRequest,
+    current_user=Depends(require_slow_query_access),
+):
+    try:
+        run_id = SlowQueryExportService().start(
+            data.model_dump(), current_user.id, current_user.username
+        )
+        return ApiResponse.ok(
+            data={"run_id": run_id},
+            msg="已创建后台导出任务，可在导出记录中查看进度并下载",
+        )
+    except (ValueError, RuntimeError) as exc:
+        return ApiResponse.error(str(exc))
+
+
+@router.get("/export-runs")
+def export_runs(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(10, ge=1, le=100),
+    current_user=Depends(require_slow_query_access),
+):
+    return ApiResponse.ok(data=SlowQueryExportService().list_runs(current_user, page, page_size))
+
+
+@router.get("/export-runs/{run_id}/download")
+def download_export(run_id: int, current_user=Depends(require_slow_query_access)):
+    try:
+        path, filename = SlowQueryExportService().file_for_download(run_id, current_user)
+        return FileResponse(path, media_type="text/csv; charset=utf-8", filename=filename)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @router.get("")

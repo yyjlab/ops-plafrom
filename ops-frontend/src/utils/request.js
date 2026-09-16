@@ -44,6 +44,7 @@ service.interceptors.response.use(
    * You can also judge the status by HTTP Status Code
    */
   response => {
+    if (response.config.rawResponse) return response
     // console.log('响应拦截器 response =', response)
     const res = response.data
     // console.log(typeof res.code)

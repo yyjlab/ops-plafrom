@@ -2,18 +2,19 @@ import json
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
 
 from fastapi import HTTPException
 from pydantic import ValidationError
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, func
 from sqlalchemy.orm import sessionmaker
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from app.models.slow_query import SlowQueryEvent, SlowQueryFingerprint, SlowQueryGovernanceHistory, SlowQuerySyncRun
+from app.models.slow_query import SlowQueryEvent, SlowQueryExportRun, SlowQueryFingerprint, SlowQueryGovernanceHistory, SlowQuerySyncRun
 from app.models.application import Application
 from app.core.deps import require_slow_query_access, require_system_admin
 from app.schemas.slow_query import SlowQueryGovernanceUpdate
@@ -22,6 +23,7 @@ from app.services.slow_query_service import (
     HuaweiLtsSlowQueryGateway,
     LtsLogPage,
     SlowQueryReportService,
+    SlowQueryExportService,
     SlowQuerySyncService,
     normalize_sql,
     parse_lts_log,
@@ -275,6 +277,17 @@ class SlowQuerySyncTransactionSpec(unittest.TestCase):
                 duplicate_count INTEGER NOT NULL DEFAULT 0, skipped_count INTEGER NOT NULL DEFAULT 0,
                 deleted_count INTEGER NOT NULL DEFAULT 0, error_message VARCHAR(1000) NOT NULL DEFAULT '',
                 created_by_name VARCHAR(50) NOT NULL DEFAULT '', create_user BIGINT,
+                create_time DATETIME DEFAULT CURRENT_TIMESTAMP, update_user BIGINT,
+                update_time DATETIME DEFAULT CURRENT_TIMESTAMP
+            )""",
+            """CREATE TABLE slow_query_export_run (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, status VARCHAR(20) NOT NULL DEFAULT 'queued',
+                filters_json TEXT NOT NULL DEFAULT '{}', selection_json TEXT NOT NULL DEFAULT '[]',
+                event_watermark_id BIGINT NOT NULL DEFAULT 0, total_count INTEGER NOT NULL DEFAULT 0,
+                exported_count INTEGER NOT NULL DEFAULT 0, file_name VARCHAR(255) NOT NULL DEFAULT '',
+                file_path VARCHAR(500) NOT NULL DEFAULT '', file_size BIGINT NOT NULL DEFAULT 0,
+                error_message VARCHAR(1000) NOT NULL DEFAULT '', started_at DATETIME, finished_at DATETIME,
+                expires_at DATETIME, created_by_name VARCHAR(50) NOT NULL DEFAULT '', create_user BIGINT,
                 create_time DATETIME DEFAULT CURRENT_TIMESTAMP, update_user BIGINT,
                 update_time DATETIME DEFAULT CURRENT_TIMESTAMP
             )""",
@@ -901,6 +914,8 @@ class SlowQuerySyncTransactionSpec(unittest.TestCase):
             recurring = SlowQueryFingerprint(
                 fingerprint="1" * 64, instance_id="recycle-rds", database_name="orders",
                 normalized_sql="SELECT * FROM orders", project_group="回收组", governance_status="pending",
+                sample_raw_sql="SELECT * FROM orders WHERE id = 123", sample_stream_name="long-query-pro",
+                sample_occurred_at=now,
                 first_seen_at=now - timedelta(days=4), last_seen_at=now,
             )
             occasional = SlowQueryFingerprint(
@@ -958,6 +973,115 @@ class SlowQuerySyncTransactionSpec(unittest.TestCase):
         self.assertEqual(filtered_overview["event_count"], 3)
         self.assertEqual(filtered_overview["fingerprint_count"], 1)
         self.assertEqual(sum(item["event_count"] for item in filtered_trend), 3)
+
+    def test_export_selection_uses_event_watermark_and_stable_tie_breaker(self):
+        now = datetime(2026, 9, 15, 10)
+        with self.Session() as db:
+            first = SlowQueryFingerprint(
+                fingerprint="a" * 64, instance_id="rds-1", database_name="orders",
+                normalized_sql="SELECT * FROM orders", first_seen_at=now, last_seen_at=now,
+            )
+            second = SlowQueryFingerprint(
+                fingerprint="b" * 64, instance_id="rds-1", database_name="orders",
+                normalized_sql="SELECT * FROM payments", first_seen_at=now, last_seen_at=now,
+            )
+            db.add_all([first, second])
+            db.flush()
+            db.add_all([
+                SlowQueryEvent(fingerprint_id=first.id, source_key="export-before-a", occurred_at=now, query_time=5),
+                SlowQueryEvent(fingerprint_id=second.id, source_key="export-before-b", occurred_at=now, query_time=5),
+            ])
+            db.commit()
+            first_id, second_id = first.id, second.id
+            watermark = db.query(func.max(SlowQueryEvent.id)).scalar()
+            db.add(SlowQueryEvent(
+                fingerprint_id=second.id, source_key="export-after-watermark", occurred_at=now, query_time=60
+            ))
+            db.commit()
+            filters = {
+                "days": 7, "instance_id": "", "database_name": "", "project_group": "",
+                "status": "", "keyword": "", "active_days_min": 0,
+                "rank_by": "total_time", "sort_order": "desc",
+            }
+            selection = SlowQueryExportService._selection(db, filters, watermark)
+
+        self.assertEqual([row["id"] for row in selection], sorted([first_id, second_id]))
+        self.assertEqual([row["total_query_time"] for row in selection], [5.0, 5.0])
+
+    def test_export_csv_values_are_formula_safe(self):
+        self.assertEqual(SlowQueryExportService._safe_csv_value("=SUM(A1:A2)"), "'=SUM(A1:A2)")
+        self.assertEqual(SlowQueryExportService._safe_csv_value(" normal"), " normal")
+
+    def test_export_task_writes_csv_in_background_service(self):
+        now = datetime(2026, 9, 15, 10)
+        with self.Session() as db:
+            fingerprint = SlowQueryFingerprint(
+                fingerprint="c" * 64, instance_id="rds-1", database_name="orders",
+                normalized_sql="SELECT * FROM orders WHERE id = ?",
+                sample_raw_sql="SELECT * FROM orders WHERE id = 123",
+                sample_occurred_at=now, sample_stream_name="long-query-pro",
+                first_seen_at=now, last_seen_at=now,
+            )
+            db.add(fingerprint)
+            db.flush()
+            db.add(SlowQueryEvent(
+                fingerprint_id=fingerprint.id, source_key="export-file-event", occurred_at=now, query_time=5
+            ))
+            db.flush()
+            watermark = db.query(func.max(SlowQueryEvent.id)).scalar()
+            run = SlowQueryExportRun(
+                status="queued",
+                filters_json=json.dumps({
+                    "days": 7, "instance_id": "", "database_name": "", "project_group": "",
+                    "status": "", "keyword": "", "active_days_min": 0,
+                    "rank_by": "total_time", "sort_order": "desc",
+                }),
+                event_watermark_id=watermark,
+                created_by_name="alice",
+            )
+            db.add(run)
+            db.commit()
+            run_id = run.id
+
+        with TemporaryDirectory() as directory, patch(
+            "app.services.slow_query_service.SessionLocal", self.Session
+        ), patch("app.services.slow_query_service.settings.slow_query_export_dir", directory), patch(
+            "app.services.slow_query_service.beijing_now", return_value=now
+        ):
+            SlowQueryExportService()._execute(run_id)
+            with self.Session() as db:
+                completed = db.query(SlowQueryExportRun).filter(SlowQueryExportRun.id == run_id).one()
+                file_content = Path(completed.file_path).read_text(encoding="utf-8-sig")
+
+        with self.Session() as db:
+            run = db.query(SlowQueryExportRun).filter(SlowQueryExportRun.id == run_id).one()
+            self.assertEqual(run.status, "success")
+            self.assertEqual(run.total_count, 1)
+            self.assertEqual(run.exported_count, 1)
+            self.assertIn("SELECT * FROM orders WHERE id = 123", file_content)
+            self.assertNotIn("指纹", file_content.splitlines()[0])
+
+    def test_export_recovery_expires_missing_temporary_file(self):
+        now = datetime(2026, 9, 15, 10)
+        with self.Session() as db:
+            run = SlowQueryExportRun(
+                status="success",
+                file_path="/tmp/ops-slow-query-exports/missing.csv",
+                expires_at=now + timedelta(hours=24),
+            )
+            db.add(run)
+            db.commit()
+            run_id = run.id
+
+        with patch("app.services.slow_query_service.SessionLocal", self.Session), patch(
+            "app.services.slow_query_service.settings.slow_query_export_dir", "/tmp/ops-slow-query-exports"
+        ), patch("app.services.slow_query_service.beijing_now", return_value=now):
+            self.assertEqual(SlowQueryExportService.recover_interrupted_runs(), 0)
+
+        with self.Session() as db:
+            run = db.query(SlowQueryExportRun).filter(SlowQueryExportRun.id == run_id).one()
+            self.assertEqual(run.status, "expired")
+            self.assertEqual(run.error_message, "临时导出文件已清理，请重新创建导出任务")
 
     def test_only_failed_sync_run_can_be_retried_with_its_original_window(self):
         now = datetime(2026, 9, 14, 11, 20)

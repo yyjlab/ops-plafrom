@@ -103,3 +103,29 @@ class SlowQuerySyncRun(AuditColumns, Base):
     deleted_count = Column(Integer, nullable=False, default=0, comment="清理过期事件数量")
     error_message = Column(String(1000), nullable=False, default="", comment="脱敏失败原因")
     created_by_name = Column(String(50), nullable=False, default="", comment="手动同步发起人")
+
+
+class SlowQueryExportRun(AuditColumns, Base):
+    __tablename__ = "slow_query_export_run"
+    __table_args__ = (Index("idx_slow_query_export_status_started", "status", "started_at"),)
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    status = Column(String(20), nullable=False, default="queued", comment="queued/running/success/failed/expired")
+    filters_json = Column(Text, nullable=False, default="{}", comment="导出筛选条件")
+    selection_json = Column(
+        Text().with_variant(MEDIUMTEXT(), "mysql"),
+        nullable=False,
+        default="[]",
+        comment="创建任务时冻结的导出指纹和指标",
+    )
+    event_watermark_id = Column(BigInteger, nullable=False, default=0, comment="导出创建时的慢 SQL 事件水位")
+    total_count = Column(Integer, nullable=False, default=0, comment="待导出 SQL 指纹数量")
+    exported_count = Column(Integer, nullable=False, default=0, comment="已写入 CSV 数量")
+    file_name = Column(String(255), nullable=False, default="", comment="下载文件名")
+    file_path = Column(String(500), nullable=False, default="", comment="服务端临时文件路径")
+    file_size = Column(BigInteger, nullable=False, default=0, comment="CSV 文件字节数")
+    error_message = Column(String(1000), nullable=False, default="", comment="导出失败原因")
+    started_at = Column(DateTime, nullable=True, comment="后台任务开始时间")
+    finished_at = Column(DateTime, nullable=True, comment="后台任务完成时间")
+    expires_at = Column(DateTime, nullable=True, comment="文件过期时间")
+    created_by_name = Column(String(50), nullable=False, default="", comment="导出发起人")

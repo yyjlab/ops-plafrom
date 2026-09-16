@@ -86,6 +86,11 @@ class Settings(BaseSettings):
     slow_query_retention_days: int = 30
     slow_query_manual_sync_minutes: int = 180
     slow_query_db_batch_size: int = 500
+    slow_query_export_max_rows: int = 5000
+    slow_query_export_max_bytes: int = 134217728
+    slow_query_export_batch_size: int = 100
+    slow_query_export_retention_hours: int = 24
+    slow_query_export_dir: str = "/tmp/ops-slow-query-exports"
     operation_log_retention_days: int = 31
     operation_log_cleanup_enabled: bool = True
 
@@ -134,6 +139,40 @@ class Settings(BaseSettings):
         if not 100 <= value <= 5000:
             raise ValueError("SLOW_QUERY_DB_BATCH_SIZE 必须在 100 到 5000 之间")
         return value
+
+    @field_validator("slow_query_export_max_rows")
+    @classmethod
+    def validate_slow_query_export_max_rows(cls, value: int) -> int:
+        if not 1 <= value <= 20000:
+            raise ValueError("SLOW_QUERY_EXPORT_MAX_ROWS 必须在 1 到 20000 之间")
+        return value
+
+    @field_validator("slow_query_export_max_bytes")
+    @classmethod
+    def validate_slow_query_export_max_bytes(cls, value: int) -> int:
+        if not 1024 * 1024 <= value <= 1024 * 1024 * 1024:
+            raise ValueError("SLOW_QUERY_EXPORT_MAX_BYTES 必须在 1 MB 到 1 GB 之间")
+        return value
+
+    @field_validator("slow_query_export_batch_size")
+    @classmethod
+    def validate_slow_query_export_batch_size(cls, value: int) -> int:
+        if not 10 <= value <= 500:
+            raise ValueError("SLOW_QUERY_EXPORT_BATCH_SIZE 必须在 10 到 500 之间")
+        return value
+
+    @field_validator("slow_query_export_retention_hours")
+    @classmethod
+    def validate_slow_query_export_retention_hours(cls, value: int) -> int:
+        if not 1 <= value <= 168:
+            raise ValueError("SLOW_QUERY_EXPORT_RETENTION_HOURS 必须在 1 到 168 之间")
+        return value
+
+    @field_validator("slow_query_export_dir")
+    @classmethod
+    def resolve_slow_query_export_dir(cls, value: str) -> str:
+        path = Path(value or "/tmp/ops-slow-query-exports").expanduser()
+        return str(path if path.is_absolute() else _BACKEND_ROOT / path)
 
     @property
     def db_url(self) -> str:

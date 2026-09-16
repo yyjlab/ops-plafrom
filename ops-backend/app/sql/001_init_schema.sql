@@ -418,6 +418,30 @@ CREATE TABLE IF NOT EXISTS `slow_query_sync_run` (
   KEY `idx_slow_query_sync_status_started` (`status`, `started_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='慢 SQL 同步记录';
 
+CREATE TABLE IF NOT EXISTS `slow_query_export_run` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `status` VARCHAR(20) NOT NULL DEFAULT 'queued' COMMENT 'queued/running/success/failed/expired',
+  `filters_json` TEXT NOT NULL COMMENT '导出筛选条件',
+  `selection_json` MEDIUMTEXT NOT NULL COMMENT '创建任务时冻结的导出指纹和指标',
+  `event_watermark_id` BIGINT NOT NULL DEFAULT 0 COMMENT '导出创建时的慢 SQL 事件水位',
+  `total_count` INT NOT NULL DEFAULT 0 COMMENT '待导出 SQL 指纹数量',
+  `exported_count` INT NOT NULL DEFAULT 0 COMMENT '已写入 CSV 数量',
+  `file_name` VARCHAR(255) NOT NULL DEFAULT '' COMMENT '下载文件名',
+  `file_path` VARCHAR(500) NOT NULL DEFAULT '' COMMENT '服务端临时文件路径',
+  `file_size` BIGINT NOT NULL DEFAULT 0 COMMENT 'CSV 文件字节数',
+  `error_message` VARCHAR(1000) NOT NULL DEFAULT '' COMMENT '导出失败原因',
+  `started_at` DATETIME DEFAULT NULL COMMENT '后台任务开始时间',
+  `finished_at` DATETIME DEFAULT NULL COMMENT '后台任务完成时间',
+  `expires_at` DATETIME DEFAULT NULL COMMENT '文件过期时间',
+  `created_by_name` VARCHAR(50) NOT NULL DEFAULT '' COMMENT '导出发起人',
+  `create_user` BIGINT DEFAULT NULL COMMENT '创建人',
+  `create_time` DATETIME DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+  `update_user` BIGINT DEFAULT NULL COMMENT '更新人',
+  `update_time` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+  PRIMARY KEY (`id`),
+  KEY `idx_slow_query_export_status_started` (`status`, `started_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='慢 SQL CSV 导出任务';
+
 CREATE TABLE IF NOT EXISTS `slow_query_governance_history` (
   `id` BIGINT NOT NULL AUTO_INCREMENT,
   `fingerprint_id` BIGINT NOT NULL COMMENT '慢 SQL 指纹主键',

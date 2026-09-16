@@ -102,6 +102,10 @@
             <span>同一实例、数据库下仅参数不同的 SQL 归为同一类</span>
             <el-tag v-if="query.active_days_min" class="recurring-filter" size="mini" type="danger" closable @close="clearRecurringFilter">多日出现：至少 {{ query.active_days_min }} 天</el-tag>
           </div>
+          <div class="export-actions">
+            <el-button icon="el-icon-document" size="small" @click="openExportRuns">导出记录</el-button>
+            <el-button icon="el-icon-download" size="small" :loading="exporting" :disabled="!total" @click="exportRanking">导出 CSV</el-button>
+          </div>
         </div>
 
         <el-table ref="rankingTable" v-loading="loading" :data="items" class="data-table desktop-table" empty-text="暂无慢 SQL 数据" :default-sort="{ prop: 'total_query_time', order: 'descending' }" @sort-change="changeRankingSort">
@@ -329,6 +333,20 @@
         </el-table-column>
       </el-table>
     </el-dialog>
+
+    <el-dialog title="导出记录" :visible.sync="exportRunsVisible" width="900px" custom-class="slow-query-dialog" append-to-body @close="stopExportPolling">
+      <el-table v-loading="exportRunsLoading" :data="exportRuns" size="small" empty-text="暂无导出记录">
+        <el-table-column prop="created_by_name" label="发起人" width="110" show-overflow-tooltip />
+        <el-table-column prop="started_at" label="开始时间" min-width="155" />
+        <el-table-column label="状态" width="90"><template slot-scope="{ row }"><el-tag size="mini" :type="exportType(row.status)">{{ exportLabel(row.status) }}</el-tag></template></el-table-column>
+        <el-table-column label="进度" width="125"><template slot-scope="{ row }">{{ row.exported_count || 0 }} / {{ row.total_count || '-' }}</template></el-table-column>
+        <el-table-column label="文件大小" width="105"><template slot-scope="{ row }">{{ formatFileSize(row.file_size) }}</template></el-table-column>
+        <el-table-column prop="expires_at" label="下载截止" min-width="155" />
+        <el-table-column label="操作" width="100">
+          <template slot-scope="{ row }"><el-button v-if="row.status === 'success'" type="text" size="mini" icon="el-icon-download" @click="downloadExport(row)">下载</el-button></template>
+        </el-table-column>
+      </el-table>
+    </el-dialog>
   </div>
 </template>
 
@@ -338,6 +356,7 @@ import Pagination from '@/components/Pagination'
 import {
   getSlowQueries, getSlowQueryDetail, getSlowQueryFilters, getSlowQueryGovernanceSummary, getSlowQueryOverview,
   refreshSlowQueryProjectGroups,
+  createSlowQueryExportRun, downloadSlowQueryExportRun, getSlowQueryExportRuns,
   getSlowQuerySyncRuns, getSlowQueryTrend, startSlowQuerySync, updateSlowQueryGovernance
 } from '@/api/slow-query'
 
@@ -346,7 +365,7 @@ export default {
   components: { Pagination },
   data() {
     return {
-      loading: false, syncing: false, saving: false, detailLoading: false, syncRunsLoading: false, refreshingProjectGroups: false,
+      loading: false, syncing: false, saving: false, detailLoading: false, syncRunsLoading: false, refreshingProjectGroups: false, exporting: false, exportRunsLoading: false,
       activeView: 'issues',
       governancePeriod: 'quarter',
       governanceProjectGroup: '',
@@ -357,9 +376,9 @@ export default {
       governanceSummary: { summary: {}, groups: [], owners: [], effects: [], effects_total: 0 },
       governanceEffectsPage: 1, governanceEffectsLimit: 10,
       requestVersion: 0, overviewRequestVersion: 0, detailRequestVersion: 0,
-      trendMetric: 'event_count', chart: null, pollTimer: null, pageDestroyed: false,
+      trendMetric: 'event_count', chart: null, pollTimer: null, exportPollTimer: null, pageDestroyed: false,
       detailVisible: false, detail: {}, governance: { status: 'pending', project_group: '', owner: '', remark: '' },
-      syncRunsVisible: false, syncRuns: [],
+      syncRunsVisible: false, syncRuns: [], exportRunsVisible: false, exportRuns: [],
       syncDialogVisible: false, syncForm: { mode: 'recent', window: [] }
     }
   },
@@ -417,6 +436,7 @@ export default {
     this.pageDestroyed = true
     window.removeEventListener('resize', this.resizeChart)
     this.stopPolling()
+    this.stopExportPolling()
     if (this.chart) this.chart.dispose()
   },
   methods: {
@@ -537,6 +557,64 @@ export default {
       this.query.page = 1
       this.query.active_days_min = 0
       this.loadAll()
+    },
+    exportRanking() {
+      if (this.exporting || !this.total) return
+      this.exporting = true
+      const data = {
+        days: this.query.days,
+        instance_id: this.query.instance_id,
+        database_name: this.query.database_name,
+        project_group: this.query.project_group,
+        status: this.query.status,
+        keyword: this.query.keyword,
+        active_days_min: this.query.active_days_min,
+        rank_by: this.query.rank_by,
+        sort_order: this.query.sort_order
+      }
+      createSlowQueryExportRun(data).then(res => {
+        this.$message.success(res.msg)
+        this.exportRunsVisible = true
+        return this.loadExportRuns()
+      }).catch(() => {}).finally(() => { this.exporting = false })
+    },
+    openExportRuns() {
+      this.exportRunsVisible = true
+      this.loadExportRuns()
+    },
+    loadExportRuns() {
+      this.exportRunsLoading = true
+      return getSlowQueryExportRuns({ page: 1, page_size: 20 }).then(res => {
+        this.exportRuns = (res.data && res.data.items) || []
+      }).finally(() => {
+        this.exportRunsLoading = false
+        this.updateExportPolling()
+      })
+    },
+    startExportPolling() {
+      this.stopExportPolling()
+      this.exportPollTimer = setTimeout(() => this.loadExportRuns(), 2000)
+    },
+    stopExportPolling() {
+      if (this.exportPollTimer) clearTimeout(this.exportPollTimer)
+      this.exportPollTimer = null
+    },
+    updateExportPolling() {
+      const active = this.exportRuns.some(item => item.status === 'queued' || item.status === 'running')
+      if (!this.pageDestroyed && this.exportRunsVisible && active) this.startExportPolling()
+      else this.stopExportPolling()
+    },
+    downloadExport(row) {
+      downloadSlowQueryExportRun(row.id).then(response => {
+        const url = URL.createObjectURL(new Blob([response.data], { type: 'text/csv;charset=utf-8' }))
+        const link = document.createElement('a')
+        link.href = url
+        link.download = row.file_name || `慢SQL排行_${row.id}.csv`
+        document.body.appendChild(link)
+        link.click()
+        document.body.removeChild(link)
+        window.setTimeout(() => URL.revokeObjectURL(url), 0)
+      }).catch(() => { this.$message.error('下载失败，文件可能已过期') })
     },
     changeRankingSort({ prop, order }) {
       const rankBy = {
@@ -703,6 +781,14 @@ export default {
     effectType(value) { return ({ observing: 'info', improved: 'success', recurring: 'danger' })[value] || 'info' },
     syncLabel(value) { return ({ running: '同步中', success: '成功', failed: '失败' })[value] || value || '-' },
     syncType(value) { return ({ running: 'warning', success: 'success', failed: 'danger' })[value] || 'info' },
+    exportLabel(value) { return ({ queued: '排队中', running: '生成中', success: '已完成', failed: '失败', expired: '已过期' })[value] || value || '-' },
+    exportType(value) { return ({ queued: 'warning', running: 'warning', success: 'success', failed: 'danger', expired: 'info' })[value] || 'info' },
+    formatFileSize(value) {
+      const bytes = Number(value || 0)
+      if (!bytes) return '-'
+      if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+      return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+    },
     formatNumber(value) { return Number(value || 0).toLocaleString('zh-CN') },
     formatSeconds(value) { return `${Number(value || 0).toFixed(2)} 秒` },
     formatDuration(value) {
@@ -748,6 +834,8 @@ export default {
 .section-heading span, .sql-meta { color: #8492a6; font-size: 12px; }
 .trend-chart { height: 200px; width: 100%; }
 .ranking-heading { margin-bottom: 14px; }
+.export-actions { display: flex; gap: 8px; }
+.export-actions .el-button { margin-left: 0; }
 .recurring-filter { margin-left: 8px; vertical-align: 1px; }
 .sql-link { background: none; border: 0; color: #2574c7; cursor: pointer; display: -webkit-box; font: inherit; line-height: 1.45; overflow: hidden; padding: 0; text-align: left; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
 .sql-link:hover { color: #409eff; }

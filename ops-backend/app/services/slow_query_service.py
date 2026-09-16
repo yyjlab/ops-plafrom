@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from datetime import datetime, time, timedelta, timezone
+import csv
 import hashlib
 import json
 import logging
+import os
+from pathlib import Path
 import re
 import threading
 from typing import Any, Iterable, TypeVar
@@ -19,10 +22,11 @@ from app.core.config import settings
 from app.core.timezone import BEIJING_TZ, beijing_now, format_datetime
 from app.db.session import SessionLocal
 from app.models.application import Application
-from app.models.slow_query import SlowQueryEvent, SlowQueryFingerprint, SlowQueryGovernanceHistory, SlowQuerySyncRun
+from app.models.slow_query import SlowQueryEvent, SlowQueryExportRun, SlowQueryFingerprint, SlowQueryGovernanceHistory, SlowQuerySyncRun
 
 logger = logging.getLogger(__name__)
 _sync_lock = threading.Lock()
+_export_lock = threading.Lock()
 _T = TypeVar("_T")
 _CUSTOM_SYNC_LOOKBACK_DAYS = 7
 
@@ -1320,13 +1324,14 @@ class SlowQueryReportService:
             rows = query.order_by(
                 order_column.asc() if sort_order == "asc" else order_column.desc(),
                 stats.c.last_seen_at.desc(),
+                SlowQueryFingerprint.id.asc(),
             ).offset(
                 (page - 1) * page_size
             ).limit(page_size).all()
             items = []
             for row in rows:
                 item = row[0]
-                items.append({
+                result = {
                     "id": item.id,
                     "fingerprint": item.fingerprint,
                     "instance_id": item.instance_id,
@@ -1348,7 +1353,8 @@ class SlowQueryReportService:
                     "max_rows_examined": int(row.max_rows_examined or 0),
                     "killed_count": int(row.killed_count or 0),
                     "last_seen_at": format_datetime(row.last_seen_at),
-                })
+                }
+                items.append(result)
             return {"total": total, "items": items}
         finally:
             db.close()
@@ -1582,3 +1588,354 @@ class SlowQueryReportService:
             "error_message": run.error_message,
             "created_by_name": run.created_by_name,
         }
+
+
+class SlowQueryExportService:
+    """Generate bounded CSV exports outside request handling."""
+
+    _status_labels = {
+        "pending": "待认领",
+        "processing": "治理中",
+        "resolved": "已解决",
+        "ignored": "已忽略",
+    }
+
+    @staticmethod
+    def _is_admin(user: Any) -> bool:
+        return any(getattr(role, "name", "") == "system_admin" for role in getattr(user, "roles", []))
+
+    @staticmethod
+    def _safe_csv_value(value: Any) -> str:
+        text = str(value if value is not None else "")
+        if text.lstrip().startswith(("=", "+", "-", "@")):
+            return f"'{text}"
+        return text
+
+    @staticmethod
+    def _file_path(run_id: int) -> Path:
+        directory = Path(settings.slow_query_export_dir)
+        return directory / f"slow-query-ranking-{run_id}.csv"
+
+    @staticmethod
+    def _run_row(run: SlowQueryExportRun) -> dict[str, Any]:
+        return {
+            "id": run.id,
+            "status": run.status,
+            "total_count": run.total_count,
+            "exported_count": run.exported_count,
+            "file_name": run.file_name,
+            "file_size": run.file_size,
+            "error_message": run.error_message,
+            "started_at": format_datetime(run.started_at),
+            "finished_at": format_datetime(run.finished_at),
+            "expires_at": format_datetime(run.expires_at),
+            "created_by_name": run.created_by_name,
+        }
+
+    @staticmethod
+    def _cleanup_expired(db: Any, now: datetime) -> None:
+        expired = db.query(SlowQueryExportRun).filter(
+            SlowQueryExportRun.status == "success",
+            SlowQueryExportRun.expires_at.is_not(None),
+            SlowQueryExportRun.expires_at <= now,
+        ).all()
+        changed = False
+        export_dir = Path(settings.slow_query_export_dir).resolve()
+        for run in expired:
+            path = Path(run.file_path).resolve() if run.file_path else None
+            if path and export_dir in path.parents:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("Unable to remove expired slow-query export: %s", path, exc_info=True)
+            run.status = "expired"
+            run.file_path = ""
+            changed = True
+        if changed:
+            db.commit()
+
+    @staticmethod
+    def recover_interrupted_runs() -> int:
+        db = SessionLocal()
+        try:
+            now = beijing_now()
+            export_dir = Path(settings.slow_query_export_dir).resolve()
+            runs = db.query(SlowQueryExportRun).filter(
+                SlowQueryExportRun.status.in_(("queued", "running"))
+            ).all()
+            for run in runs:
+                run.status = "failed"
+                run.finished_at = now
+                run.error_message = "后端进程中断，导出未完成；请重新创建导出任务"
+            expired = db.query(SlowQueryExportRun).filter(
+                SlowQueryExportRun.status == "success"
+            ).all()
+            for run in expired:
+                path = Path(run.file_path).resolve() if run.file_path else None
+                if not path or export_dir not in path.parents or not path.is_file():
+                    run.status = "expired"
+                    run.file_path = ""
+                    run.error_message = "临时导出文件已清理，请重新创建导出任务"
+            if runs or expired:
+                db.commit()
+            return len(runs)
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    def start(self, filters: dict[str, Any], user_id: int, username: str) -> int:
+        if not _export_lock.acquire(blocking=False):
+            raise RuntimeError("已有慢 SQL 导出任务正在生成，请完成后再创建")
+        try:
+            db = SessionLocal()
+            try:
+                now = beijing_now()
+                self._cleanup_expired(db, now)
+                active = db.query(SlowQueryExportRun.id).filter(
+                    SlowQueryExportRun.status.in_(("queued", "running"))
+                ).first()
+                if active:
+                    raise RuntimeError("已有慢 SQL 导出任务正在生成，请完成后再创建")
+                watermark = db.query(func.max(SlowQueryEvent.id)).scalar() or 0
+                run = SlowQueryExportRun(
+                    status="queued",
+                    filters_json=json.dumps(filters, ensure_ascii=False, separators=(",", ":")),
+                    event_watermark_id=int(watermark),
+                    created_by_name=username[:50],
+                    create_user=user_id,
+                    update_user=user_id,
+                )
+                db.add(run)
+                db.commit()
+                db.refresh(run)
+                run_id = run.id
+            except Exception:
+                db.rollback()
+                raise
+            finally:
+                db.close()
+            worker = threading.Thread(target=self._execute, args=(run_id,), daemon=True)
+            worker.start()
+            return run_id
+        finally:
+            _export_lock.release()
+
+    @staticmethod
+    def _selection(db: Any, filters: dict[str, Any], watermark: int) -> list[dict[str, Any]]:
+        start = SlowQueryReportService._window_start(int(filters["days"]))
+        stats = db.query(
+            SlowQueryEvent.fingerprint_id.label("fingerprint_id"),
+            func.count(SlowQueryEvent.id).label("event_count"),
+            func.count(func.distinct(func.date(SlowQueryEvent.occurred_at))).label("active_days"),
+            func.sum(SlowQueryEvent.query_time).label("total_query_time"),
+            func.avg(SlowQueryEvent.query_time).label("avg_query_time"),
+            func.max(SlowQueryEvent.query_time).label("max_query_time"),
+            func.max(SlowQueryEvent.rows_examined).label("max_rows_examined"),
+            func.sum(SlowQueryEvent.killed).label("killed_count"),
+            func.max(SlowQueryEvent.occurred_at).label("last_seen_at"),
+        ).filter(
+            SlowQueryEvent.occurred_at >= start,
+            SlowQueryEvent.id <= watermark,
+        ).group_by(SlowQueryEvent.fingerprint_id).subquery()
+        query = db.query(
+            SlowQueryFingerprint.id.label("fingerprint_id"),
+            stats.c.event_count,
+            stats.c.active_days,
+            stats.c.total_query_time,
+            stats.c.avg_query_time,
+            stats.c.max_query_time,
+            stats.c.max_rows_examined,
+            stats.c.killed_count,
+            stats.c.last_seen_at,
+        ).join(stats, stats.c.fingerprint_id == SlowQueryFingerprint.id)
+        instance_id = filters.get("instance_id", "")
+        database_name = filters.get("database_name", "")
+        project_group = str(filters.get("project_group", "")).strip()
+        status = filters.get("status", "")
+        keyword = str(filters.get("keyword", "")).strip()
+        active_days_min = int(filters.get("active_days_min", 0) or 0)
+        if instance_id:
+            query = query.filter(SlowQueryFingerprint.instance_id == instance_id)
+        if database_name:
+            query = query.filter(SlowQueryFingerprint.database_name == database_name)
+        if project_group:
+            query = query.filter(SlowQueryFingerprint.project_group == project_group)
+        if status:
+            query = query.filter(SlowQueryFingerprint.governance_status == status)
+        if active_days_min:
+            query = query.filter(stats.c.active_days >= active_days_min)
+        if keyword:
+            term = f"%{keyword}%"
+            query = query.filter(or_(
+                SlowQueryFingerprint.normalized_sql.like(term),
+                SlowQueryFingerprint.instance_id.like(term),
+                SlowQueryFingerprint.database_name.like(term),
+                SlowQueryFingerprint.project_group.like(term),
+                SlowQueryFingerprint.owner.like(term),
+            ))
+        order_columns = {
+            "count": stats.c.event_count,
+            "max_time": stats.c.max_query_time,
+            "rows": stats.c.max_rows_examined,
+            "killed": stats.c.killed_count,
+            "active_days": stats.c.active_days,
+            "total_time": stats.c.total_query_time,
+        }
+        order_column = order_columns[filters["rank_by"]]
+        rows = query.order_by(
+            order_column.asc() if filters["sort_order"] == "asc" else order_column.desc(),
+            stats.c.last_seen_at.desc(),
+            SlowQueryFingerprint.id.asc(),
+        ).limit(settings.slow_query_export_max_rows + 1).all()
+        if len(rows) > settings.slow_query_export_max_rows:
+            raise ValueError(
+                f"当前筛选结果超过 {settings.slow_query_export_max_rows} 条，请缩小筛选范围后导出"
+            )
+        return [{
+            "id": int(row.fingerprint_id),
+            "event_count": int(row.event_count or 0),
+            "active_days": int(row.active_days or 0),
+            "total_query_time": round(float(row.total_query_time or 0), 2),
+            "avg_query_time": round(float(row.avg_query_time or 0), 3),
+            "max_query_time": round(float(row.max_query_time or 0), 3),
+            "max_rows_examined": int(row.max_rows_examined or 0),
+            "killed_count": int(row.killed_count or 0),
+            "last_seen_at": format_datetime(row.last_seen_at),
+        } for row in rows]
+
+    def _mark_failed(self, run_id: int, message: str) -> None:
+        db = SessionLocal()
+        try:
+            run = db.query(SlowQueryExportRun).filter(SlowQueryExportRun.id == run_id).first()
+            if run:
+                run.status = "failed"
+                run.finished_at = beijing_now()
+                run.error_message = message[:1000]
+                db.commit()
+        except Exception:
+            db.rollback()
+            logger.exception("Unable to save slow-query export failure: run=%s", run_id)
+        finally:
+            db.close()
+
+    def _execute(self, run_id: int) -> None:
+        _export_lock.acquire()
+        temporary_path: Path | None = None
+        try:
+            db = SessionLocal()
+            try:
+                run = db.query(SlowQueryExportRun).filter(SlowQueryExportRun.id == run_id).first()
+                if not run:
+                    return
+                run.status = "running"
+                run.started_at = beijing_now()
+                run.error_message = ""
+                db.commit()
+                filters = json.loads(run.filters_json)
+                selection = self._selection(db, filters, run.event_watermark_id)
+                if not selection:
+                    raise ValueError("当前筛选条件下没有可导出的慢 SQL")
+                run.selection_json = json.dumps(selection, ensure_ascii=False, separators=(",", ":"))
+                run.total_count = len(selection)
+                db.commit()
+
+                file_path = self._file_path(run_id)
+                file_path.parent.mkdir(parents=True, exist_ok=True)
+                temporary_path = file_path.with_suffix(".csv.part")
+                header = [
+                    "SQL 模板", "实例", "数据库", "项目组", "负责人", "治理状态",
+                    "出现次数", "活跃天数", "累计耗时（秒）", "平均耗时（秒）", "最大耗时（秒）",
+                    "最大扫描行", "被 Kill 次数", "最近出现", "定位样本时间", "定位样本日志流",
+                    "定位样本 SQL", "样本是否截断",
+                ]
+                with temporary_path.open("w", encoding="utf-8-sig", newline="") as csv_file:
+                    writer = csv.writer(csv_file, lineterminator="\r\n")
+                    writer.writerow(header)
+                    for chunk in _chunks(selection, settings.slow_query_export_batch_size):
+                        fingerprint_ids = [row["id"] for row in chunk]
+                        fingerprints = db.query(SlowQueryFingerprint).filter(
+                            SlowQueryFingerprint.id.in_(fingerprint_ids)
+                        ).all()
+                        by_id = {item.id: item for item in fingerprints}
+                        for metric in chunk:
+                            item = by_id.get(metric["id"])
+                            if not item:
+                                continue
+                            writer.writerow([self._safe_csv_value(value) for value in [
+                                item.normalized_sql,
+                                item.instance_id,
+                                item.database_name,
+                                item.project_group or "未分配",
+                                item.owner or "未分配",
+                                self._status_labels.get(item.governance_status, item.governance_status),
+                                metric["event_count"],
+                                metric["active_days"],
+                                metric["total_query_time"],
+                                metric["avg_query_time"],
+                                metric["max_query_time"],
+                                metric["max_rows_examined"],
+                                metric["killed_count"],
+                                metric["last_seen_at"],
+                                format_datetime(item.sample_occurred_at),
+                                item.sample_stream_name,
+                                item.sample_raw_sql,
+                                "是（LTS 样本已按 64 KB 截断）" if item.sample_truncated else "否",
+                            ]])
+                        csv_file.flush()
+                        if csv_file.tell() > settings.slow_query_export_max_bytes:
+                            raise ValueError(
+                                f"导出文件超过 {settings.slow_query_export_max_bytes // (1024 * 1024)} MB 安全上限，请缩小筛选范围"
+                            )
+                        run.exported_count += sum(1 for metric in chunk if metric["id"] in by_id)
+                        db.commit()
+                os.replace(temporary_path, file_path)
+                run.status = "success"
+                run.file_name = f"慢SQL排行_近{filters['days']}天_{run.id}.csv"
+                run.file_path = str(file_path)
+                run.file_size = file_path.stat().st_size
+                run.finished_at = beijing_now()
+                run.expires_at = run.finished_at + timedelta(hours=settings.slow_query_export_retention_hours)
+                db.commit()
+                logger.info("Slow-query export completed: run=%s rows=%s bytes=%s", run_id, run.exported_count, run.file_size)
+            except Exception as exc:
+                db.rollback()
+                if temporary_path:
+                    temporary_path.unlink(missing_ok=True)
+                self._mark_failed(run_id, str(exc) or "导出失败")
+                logger.exception("Slow-query export failed: run=%s", run_id)
+            finally:
+                db.close()
+        finally:
+            _export_lock.release()
+
+    def list_runs(self, current_user: Any, page: int, page_size: int) -> dict[str, Any]:
+        db = SessionLocal()
+        try:
+            self._cleanup_expired(db, beijing_now())
+            query = db.query(SlowQueryExportRun)
+            if not self._is_admin(current_user):
+                query = query.filter(SlowQueryExportRun.create_user == current_user.id)
+            total = query.count()
+            rows = query.order_by(SlowQueryExportRun.id.desc()).offset((page - 1) * page_size).limit(page_size).all()
+            return {"total": total, "items": [self._run_row(row) for row in rows]}
+        finally:
+            db.close()
+
+    def file_for_download(self, run_id: int, current_user: Any) -> tuple[Path, str]:
+        db = SessionLocal()
+        try:
+            self._cleanup_expired(db, beijing_now())
+            run = db.query(SlowQueryExportRun).filter(SlowQueryExportRun.id == run_id).first()
+            if not run or (not self._is_admin(current_user) and run.create_user != current_user.id):
+                raise ValueError("导出任务不存在或无权下载")
+            if run.status != "success":
+                raise ValueError("导出文件尚未生成或已过期")
+            path = Path(run.file_path).resolve()
+            export_dir = Path(settings.slow_query_export_dir).resolve()
+            if export_dir not in path.parents or not path.is_file():
+                raise ValueError("导出文件不存在或已过期")
+            return path, run.file_name or path.name
+        finally:
+            db.close()
