@@ -5,7 +5,10 @@
       <div class="form-section-title">新建投递批次</div>
       <el-form label-position="top" :model="form">
         <div class="form-grid"><el-form-item label="Exchange"><el-input v-model.trim="form.exchange_name" /></el-form-item><el-form-item label="Routing Key"><el-input v-model.trim="form.routing_key" placeholder="默认交换机时通常为队列名" /></el-form-item><el-form-item label="发送间隔（秒）"><el-input-number v-model="form.interval_seconds" :min="0.1" :max="10" :step="0.1" :precision="1" controls-position="right" /></el-form-item><el-form-item label="消息持久化"><el-radio-group v-model="form.delivery_mode"><el-radio :label="2">持久化</el-radio><el-radio :label="1">非持久化</el-radio></el-radio-group></el-form-item></div>
-        <el-form-item label="通用 Header（JSON，对本批次所有消息生效）"><el-input v-model="form.headers_json" type="textarea" :rows="3" /></el-form-item>
+        <el-form-item>
+          <template slot="label"><span>通用 Header（JSON，对本批次所有消息生效）</span><el-button class="header-convert-button" type="text" icon="el-icon-refresh" @click="convertHeadersToJson">转换为 JSON</el-button></template>
+          <el-input v-model="form.headers_json" type="textarea" :autosize="{ minRows: 3, maxRows: 8 }" />
+        </el-form-item>
         <el-form-item label="消息模式"><el-radio-group v-model="form.payload_mode"><el-radio-button label="raw">原样 JSON</el-radio-button><el-radio-button label="template">模板消息</el-radio-button></el-radio-group></el-form-item>
         <el-form-item v-if="form.payload_mode === 'template'" label="消息模板">
           <el-input v-model="form.message_template" type="textarea" :rows="4" :placeholder="templatePlaceholder" />
@@ -16,16 +19,16 @@
     </section>
     <section class="history-section">
       <div class="section-heading"><h3>投递记录</h3><span>执行中的批次每 10 秒自动刷新</span></div>
-      <el-table v-loading="loading" :data="items" class="data-table">
-        <el-table-column prop="id" label="批次" width="90" />
-        <el-table-column prop="exchange_name" label="Exchange" min-width="160" show-overflow-tooltip />
-        <el-table-column prop="routing_key" label="Routing Key" min-width="190" show-overflow-tooltip />
-        <el-table-column label="消息" width="220"><template slot-scope="{row}">{{ messageSummary(row) }}</template></el-table-column>
-        <el-table-column label="间隔" width="90" align="center"><template slot-scope="{row}">{{ row.interval_seconds }}s</template></el-table-column>
-        <el-table-column label="状态" width="100"><template slot-scope="{row}"><el-tag size="mini" :type="statusType(row.status)">{{ statusLabel(row.status) }}</el-tag></template></el-table-column>
-        <el-table-column prop="created_name" label="操作人" width="110" />
+      <el-table v-loading="loading" :data="items" class="data-table mq-history-table">
+        <el-table-column prop="id" label="批次" width="80" align="center" />
+        <el-table-column prop="exchange_name" label="Exchange" width="190" show-overflow-tooltip />
+        <el-table-column prop="routing_key" label="Routing Key" width="310" show-overflow-tooltip />
+        <el-table-column label="消息" width="240"><template slot-scope="{row}">{{ messageSummary(row) }}</template></el-table-column>
+        <el-table-column label="间隔" width="80" align="center"><template slot-scope="{row}">{{ row.interval_seconds }}s</template></el-table-column>
+        <el-table-column label="状态" width="100" align="center"><template slot-scope="{row}"><el-tag size="mini" :type="statusType(row.status)">{{ statusLabel(row.status) }}</el-tag></template></el-table-column>
+        <el-table-column prop="created_name" label="操作人" width="130" show-overflow-tooltip />
         <el-table-column prop="create_time" label="创建时间" width="175" />
-        <el-table-column label="详情" width="90" fixed="right"><template slot-scope="{row}"><el-button type="text" @click="showDetail(row)">查看</el-button></template></el-table-column>
+        <el-table-column label="详情" width="80" align="center"><template slot-scope="{row}"><el-button type="text" @click="showDetail(row)">查看</el-button></template></el-table-column>
       </el-table>
     </section>
     <pagination v-show="total" :total="total" :page.sync="query.page" :limit.sync="query.limit" @pagination="load" />
@@ -78,6 +81,65 @@ export default {
     loadDefaults() { getMQPublishDefaults().then(res => { const data = res.data || {}; this.configured = data.configured; this.configMessage = data.message || ''; this.form.exchange_name = data.exchange_name || 'amq.default'; this.form.interval_seconds = data.interval_seconds || 0.5; this.form.delivery_mode = data.delivery_mode || 2 }) },
     load() { this.loading = true; getMQPublishBatches({ page: this.query.page, page_size: this.query.limit }).then(res => { this.items = res.data.items || []; this.total = res.data.total || 0; clearTimeout(this.refreshTimer); if (this.items.some(item => ['queued', 'running', 'stopping'].includes(item.status))) this.refreshTimer = setTimeout(this.load, 10000) }).finally(() => { this.loading = false }) },
     preview() { this.previewing = true; previewMQPublish(this.form).then(res => { this.previewData = res.data || {}; this.previewVisible = true }).finally(() => { this.previewing = false }) },
+    convertHeadersToJson() {
+      const source = this.form.headers_json.trim()
+      if (!source) {
+        this.$message.warning('请先填写 Header')
+        return
+      }
+      try {
+        const parsed = JSON.parse(source)
+        if (!parsed || Array.isArray(parsed) || typeof parsed !== 'object') {
+          this.$message.error('Header 必须是 JSON 对象')
+          return
+        }
+        this.form.headers_json = JSON.stringify(parsed, null, 2)
+        this.$message.success('Header 已转换为 JSON')
+        return
+      } catch (_) {
+        // Continue with the key-value format below.
+      }
+      const unwrapJsonString = value => {
+        try {
+          const parsed = JSON.parse(value)
+          return typeof parsed === 'string' ? parsed : value
+        } catch (_) {
+          return value
+        }
+      }
+      const headers = {}
+      const lines = source.split(/\r?\n/)
+      for (let index = 0; index < lines.length; index += 1) {
+        const line = lines[index].trim()
+        if (!line) continue
+        const match = line.match(/^([^：:]+?)\s*[：:]\s*(.*)$/)
+        if (!match || !match[1].trim()) {
+          this.$message.error(`第 ${index + 1} 行 Header 格式无效，请使用“键：值”`)
+          return
+        }
+        const rawKey = match[1].trim()
+        const key = unwrapJsonString(rawKey)
+        if (!key.trim()) {
+          this.$message.error(`第 ${index + 1} 行 Header 键不能为空`)
+          return
+        }
+        if (Object.prototype.hasOwnProperty.call(headers, key)) {
+          this.$message.error(`第 ${index + 1} 行 Header 键重复：${key}`)
+          return
+        }
+        const rawValue = match[2].trim()
+        const value = rawKey.startsWith('"') && rawKey.endsWith('"') && rawValue.endsWith(',')
+          ? rawValue.slice(0, -1).trim()
+          : rawValue
+        headers[key] = unwrapJsonString(value)
+      }
+      if (!Object.keys(headers).length) {
+        this.$message.warning('请先填写 Header')
+        return
+      }
+      this.form.headers_json = JSON.stringify(headers, null, 2)
+      this.$message.success('Header 已转换为 JSON')
+    },
     publish() { this.$confirm(`确认向 ${this.form.routing_key} 投递 ${this.messageCount} 条消息吗？`, '批量投递确认', { type: 'warning' }).then(() => { this.publishing = true; return createMQPublish(this.form) }).then(() => { this.$message.success('投递批次已创建'); this.form.messages_content = ''; this.previewVisible = false; this.load() }).catch(() => {}).finally(() => { this.publishing = false }) },
     showDetail(row) { this.detail = { id: row.id }; this.detailVisible = true; this.refreshDetail() },
     refreshDetail() { if (!this.detail.id) return; this.detailLoading = true; getMQPublishBatch(this.detail.id).then(res => { this.detail = res.data || {}; this.load(); this.scheduleDetailRefresh() }).finally(() => { this.detailLoading = false }) },
@@ -92,5 +154,5 @@ export default {
 </script>
 
 <style scoped>
-.mq-page-heading { gap: 24px; }.heading-actions { align-items: center; display: flex; gap: 16px; }.config-alert { min-width: 340px; width: 420px; }.config-alert ::v-deep .el-alert__title { font-size: 13px; }.publish-form, .history-section { border-top: 1px solid #e7edf5; margin-top: 20px; padding-top: 20px; }.form-section-title, .section-heading h3 { color: #253858; font-size: 16px; font-weight: 600; margin: 0; }.form-grid { display: grid; gap: 18px; grid-template-columns: minmax(190px, 1fr) minmax(240px, 1.2fr) minmax(160px, .6fr) minmax(180px, .8fr); max-width: 1080px; }.form-grid ::v-deep .el-input-number { width: 100%; }.input-hint, .section-heading span, .preview-count { color: #8492a6; font-size: 13px; }.input-hint { margin-top: 7px; }.actions, .detail-heading, .section-heading { align-items: center; display: flex; gap: 10px; }.section-heading { justify-content: space-between; margin-bottom: 14px; }.history-section { margin-bottom: 14px; }.detail-heading { color: #66758c; justify-content: space-between; margin-bottom: 14px; }.preview-output { background: #1f2d35; color: #d8e2ea; max-height: 360px; overflow: auto; padding: 14px; white-space: pre-wrap; word-break: break-word; }@media (max-width: 900px) { .mq-page-heading, .heading-actions, .detail-heading, .section-heading { align-items: flex-start; flex-direction: column; }.config-alert { min-width: 0; width: 100%; }.form-grid { grid-template-columns: 1fr; } }
+  .mq-page-heading { gap: 24px; }.heading-actions { align-items: center; display: flex; gap: 16px; }.config-alert { min-width: 340px; width: 420px; }.config-alert ::v-deep .el-alert__title { font-size: 13px; }.publish-form, .history-section { border-top: 1px solid #e7edf5; margin-top: 20px; padding-top: 20px; }.form-section-title, .section-heading h3 { color: #253858; font-size: 16px; font-weight: 600; margin: 0; }.form-grid { display: grid; gap: 18px; grid-template-columns: minmax(190px, 1fr) minmax(240px, 1.2fr) minmax(160px, .6fr) minmax(180px, .8fr); max-width: 1080px; }.form-grid ::v-deep .el-input-number { width: 100%; }.header-convert-button { margin-left: 10px; padding: 0; }.input-hint, .section-heading span, .preview-count { color: #8492a6; font-size: 13px; }.input-hint { margin-top: 7px; }.actions, .detail-heading, .section-heading { align-items: center; display: flex; gap: 10px; }.section-heading { justify-content: space-between; margin-bottom: 14px; }.history-section { margin-bottom: 14px; }.mq-history-table { width: 100%; }.detail-heading { color: #66758c; justify-content: space-between; margin-bottom: 14px; }.preview-output { background: #1f2d35; color: #d8e2ea; max-height: 360px; overflow: auto; padding: 14px; white-space: pre-wrap; word-break: break-word; }@media (max-width: 900px) { .mq-page-heading, .heading-actions, .detail-heading, .section-heading { align-items: flex-start; flex-direction: column; }.config-alert { min-width: 0; width: 100%; }.form-grid { grid-template-columns: 1fr; } }
 </style>
