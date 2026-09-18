@@ -1,5 +1,4 @@
 import base64
-import hashlib
 import json
 import logging
 import threading
@@ -11,8 +10,6 @@ from urllib.request import Request, build_opener
 
 from sqlalchemy import func
 
-from cryptography.fernet import Fernet, InvalidToken
-
 from app.core.config import settings
 from app.core.timezone import beijing_now, format_datetime
 from app.db.session import SessionLocal
@@ -23,22 +20,6 @@ _worker_lock = threading.Lock()
 _work_available = threading.Event()
 _worker_thread: threading.Thread | None = None
 logger = logging.getLogger(__name__)
-
-
-def _cipher() -> Fernet:
-    key = base64.urlsafe_b64encode(hashlib.sha256(settings.secret_key.encode("utf-8")).digest())
-    return Fernet(key)
-
-
-def _encrypt(value: str) -> str:
-    return _cipher().encrypt(value.encode("utf-8")).decode("utf-8")
-
-
-def _decrypt(value: str) -> str:
-    try:
-        return _cipher().decrypt(value.encode("utf-8")).decode("utf-8")
-    except InvalidToken as exc:
-        raise RuntimeError("消息内容无法解密，请确认 SECRET_KEY 未变更") from exc
 
 
 def validate_mq_settings() -> None:
@@ -97,8 +78,7 @@ def create_batch(db, data, user) -> MQPublishBatch:
         db.add(MQPublishItem(
             batch_id=batch.id,
             sequence=sequence,
-            payload_encrypted=_encrypt(payload),
-            payload_hash=hashlib.sha256(payload.encode("utf-8")).hexdigest(),
+            payload=payload,
             create_user=user.id,
             update_user=user.id,
         ))
@@ -138,7 +118,7 @@ def batch_dict(db, batch: MQPublishBatch, include_items: bool = False, outcome_c
         data["items"] = [{
             "id": item.id,
             "sequence": item.sequence,
-            "payload_hash": item.payload_hash,
+            "payload": item.payload,
             "status": item.status,
             "http_status": item.http_status,
             "routed": item.routed,
@@ -295,7 +275,7 @@ def _run_batch(batch_id: int) -> None:
                 if not claimed:
                     continue
                 db.refresh(item)
-                http_status, outcome, message = _publish(batch, _decrypt(item.payload_encrypted))
+                http_status, outcome, message = _publish(batch, item.payload)
                 item.http_status, item.response_message, item.finished_at = http_status or None, message, beijing_now()
                 item.status = outcome
                 item.routed = 1 if outcome == "success" else 0 if outcome == "failed" else None

@@ -33,7 +33,19 @@
     </section>
     <pagination v-show="total" :total="total" :page.sync="query.page" :limit.sync="query.limit" @pagination="load" />
     <el-dialog title="消息预览" :visible.sync="previewVisible" width="820px" append-to-body><p class="preview-count">共 {{ previewData.total_count }} 条消息，以下展示前 {{ (previewData.preview || []).length }} 条最终消息体。</p><pre class="preview-output">{{ (previewData.preview || []).join('\n') }}</pre><div slot="footer"><el-button @click="previewVisible = false">关闭</el-button><el-button type="danger" @click="previewVisible = false; publish()">确认投递</el-button></div></el-dialog>
-    <el-dialog :title="`投递批次 #${detail.id || ''}`" :visible.sync="detailVisible" width="1100px" append-to-body @close="stopDetailRefresh"><div class="detail-heading"><span>{{ detail.exchange_name }} · {{ detail.routing_key }} · 间隔 {{ detail.interval_seconds }} 秒</span><div><el-button v-if="canStop" size="mini" type="danger" icon="el-icon-video-pause" :loading="stopping" @click="stop">停止后续投递</el-button><el-button size="mini" icon="el-icon-refresh" :loading="detailLoading" @click="refreshDetail">刷新</el-button></div></div><el-table v-loading="detailLoading" :data="detail.items || []" max-height="440" class="data-table compact-table"><el-table-column prop="sequence" label="#" width="70" /><el-table-column prop="payload_hash" label="消息摘要 SHA-256" min-width="260" show-overflow-tooltip /><el-table-column label="状态" width="100"><template slot-scope="{row}"><el-tag size="mini" :type="statusType(row.status)">{{ statusLabel(row.status) }}</el-tag></template></el-table-column><el-table-column prop="http_status" label="HTTP" width="90" /><el-table-column label="路由" width="90"><template slot-scope="{row}">{{ row.routed === null ? '-' : row.routed ? '是' : '否' }}</template></el-table-column><el-table-column prop="response_message" label="结果" min-width="220" show-overflow-tooltip /><el-table-column prop="finished_at" label="完成时间" width="175" /></el-table><div slot="footer"><el-button @click="detailVisible = false">关闭</el-button></div></el-dialog>
+    <el-dialog :title="`投递批次 #${detail.id || ''}`" :visible.sync="detailVisible" width="92%" append-to-body @close="closeDetail">
+      <div class="detail-heading"><span>{{ detail.exchange_name }} · {{ detail.routing_key }} · 间隔 {{ detail.interval_seconds }} 秒</span><div class="detail-actions"><el-input v-model.trim="payloadKeyword" clearable size="mini" class="payload-search" placeholder="搜索消息内容" /><el-button v-if="canStop" size="mini" type="danger" icon="el-icon-video-pause" :loading="stopping" @click="stop">停止后续投递</el-button><el-button size="mini" icon="el-icon-refresh" :loading="detailLoading" @click="refreshDetail">刷新</el-button></div></div>
+      <el-table v-loading="detailLoading" :data="filteredDetailItems" max-height="520" class="data-table compact-table">
+        <el-table-column prop="sequence" label="#" width="70" />
+        <el-table-column label="消息内容" min-width="480"><template slot-scope="{row}"><pre class="message-payload">{{ row.payload }}</pre></template></el-table-column>
+        <el-table-column label="状态" width="100"><template slot-scope="{row}"><el-tag size="mini" :type="statusType(row.status)">{{ statusLabel(row.status) }}</el-tag></template></el-table-column>
+        <el-table-column prop="http_status" label="HTTP" width="90" />
+        <el-table-column label="路由" width="90"><template slot-scope="{row}">{{ row.routed === null ? '-' : row.routed ? '是' : '否' }}</template></el-table-column>
+        <el-table-column prop="response_message" label="结果" min-width="180" show-overflow-tooltip />
+        <el-table-column prop="finished_at" label="完成时间" width="175" />
+      </el-table>
+      <div slot="footer"><el-button @click="detailVisible = false">关闭</el-button></div>
+    </el-dialog>
   </div>
 </template>
 
@@ -56,6 +68,7 @@ export default {
       detailVisible: false,
       previewData: {},
       detail: {},
+      payloadKeyword: '',
       items: [],
       total: 0,
       refreshTimer: null,
@@ -74,7 +87,7 @@ export default {
       }
     }
   },
-  computed: { messageCount() { return this.form.messages_content.split(/\r?\n/).filter(line => line.trim()).length }, canStop() { return ['queued', 'running', 'stopping'].includes(this.detail.status) && (this.detail.items || []).some(item => item.status === 'queued') } },
+  computed: { messageCount() { return this.form.messages_content.split(/\r?\n/).filter(line => line.trim()).length }, canStop() { return ['queued', 'running', 'stopping'].includes(this.detail.status) && (this.detail.items || []).some(item => item.status === 'queued') }, filteredDetailItems() { const keyword = this.payloadKeyword.toLowerCase(); return (this.detail.items || []).filter(item => !keyword || `${item.sequence} ${item.payload || ''}`.toLowerCase().includes(keyword)) } },
   created() { this.loadDefaults(); this.load() },
   beforeDestroy() { clearTimeout(this.refreshTimer); this.stopDetailRefresh() },
   methods: {
@@ -141,10 +154,11 @@ export default {
       this.$message.success('Header 已转换为 JSON')
     },
     publish() { this.$confirm(`确认向 ${this.form.routing_key} 投递 ${this.messageCount} 条消息吗？`, '批量投递确认', { type: 'warning' }).then(() => { this.publishing = true; return createMQPublish(this.form) }).then(() => { this.$message.success('投递批次已创建'); this.form.messages_content = ''; this.previewVisible = false; this.load() }).catch(() => {}).finally(() => { this.publishing = false }) },
-    showDetail(row) { this.detail = { id: row.id }; this.detailVisible = true; this.refreshDetail() },
+    showDetail(row) { this.payloadKeyword = ''; this.detail = { id: row.id }; this.detailVisible = true; this.refreshDetail() },
     refreshDetail() { if (!this.detail.id) return; this.detailLoading = true; getMQPublishBatch(this.detail.id).then(res => { this.detail = res.data || {}; this.load(); this.scheduleDetailRefresh() }).finally(() => { this.detailLoading = false }) },
     scheduleDetailRefresh() { clearTimeout(this.detailTimer); if (this.detailVisible && ['queued', 'running', 'stopping'].includes(this.detail.status)) this.detailTimer = setTimeout(this.refreshDetail, 10000) },
     stopDetailRefresh() { clearTimeout(this.detailTimer); this.detailTimer = null },
+    closeDetail() { this.payloadKeyword = ''; this.stopDetailRefresh() },
     stop() { this.$confirm('尚未开始的消息将不再投递，已发送的消息不会撤回。确认停止吗？', '停止后续投递', { type: 'warning' }).then(() => { this.stopping = true; return stopMQPublish(this.detail.id) }).then(res => { this.detail = res.data || this.detail; this.$message.success(res.msg || '已停止后续投递'); this.load(); this.scheduleDetailRefresh() }).catch(() => {}).finally(() => { this.stopping = false }) },
     messageSummary(row) { const parts = [`${row.total_count} 条`, `成功 ${row.success_count}`, `失败 ${row.failure_count}`]; if (row.unknown_count) parts.push(`未知 ${row.unknown_count}`); if (row.interrupted_count) parts.push(`中断 ${row.interrupted_count}`); return parts.join(' / ') },
     statusLabel(value) { return ({ queued: '等待执行', running: '投递中', stopping: '停止中', stopped: '已停止', success: '投递完成', partial: '部分失败', failed: '失败', uncertain: '结果未知', interrupted: '已中断' })[value] || value },
@@ -154,5 +168,5 @@ export default {
 </script>
 
 <style scoped>
-  .mq-page-heading { gap: 24px; }.heading-actions { align-items: center; display: flex; gap: 16px; }.config-alert { min-width: 340px; width: 420px; }.config-alert ::v-deep .el-alert__title { font-size: 13px; }.publish-form, .history-section { border-top: 1px solid #e7edf5; margin-top: 20px; padding-top: 20px; }.form-section-title, .section-heading h3 { color: #253858; font-size: 16px; font-weight: 600; margin: 0; }.form-grid { display: grid; gap: 18px; grid-template-columns: minmax(190px, 1fr) minmax(240px, 1.2fr) minmax(160px, .6fr) minmax(180px, .8fr); max-width: 1080px; }.form-grid ::v-deep .el-input-number { width: 100%; }.header-convert-button { margin-left: 10px; padding: 0; }.input-hint, .section-heading span, .preview-count { color: #8492a6; font-size: 13px; }.input-hint { margin-top: 7px; }.actions, .detail-heading, .section-heading { align-items: center; display: flex; gap: 10px; }.section-heading { justify-content: space-between; margin-bottom: 14px; }.history-section { margin-bottom: 14px; }.mq-history-table { width: 100%; }.detail-heading { color: #66758c; justify-content: space-between; margin-bottom: 14px; }.preview-output { background: #1f2d35; color: #d8e2ea; max-height: 360px; overflow: auto; padding: 14px; white-space: pre-wrap; word-break: break-word; }@media (max-width: 900px) { .mq-page-heading, .heading-actions, .detail-heading, .section-heading { align-items: flex-start; flex-direction: column; }.config-alert { min-width: 0; width: 100%; }.form-grid { grid-template-columns: 1fr; } }
+  .mq-page-heading { gap: 24px; }.heading-actions { align-items: center; display: flex; gap: 16px; }.config-alert { min-width: 340px; width: 420px; }.config-alert ::v-deep .el-alert__title { font-size: 13px; }.publish-form, .history-section { border-top: 1px solid #e7edf5; margin-top: 20px; padding-top: 20px; }.form-section-title, .section-heading h3 { color: #253858; font-size: 16px; font-weight: 600; margin: 0; }.form-grid { display: grid; gap: 18px; grid-template-columns: minmax(190px, 1fr) minmax(240px, 1.2fr) minmax(160px, .6fr) minmax(180px, .8fr); max-width: 1080px; }.form-grid ::v-deep .el-input-number { width: 100%; }.header-convert-button { margin-left: 10px; padding: 0; }.input-hint, .section-heading span, .preview-count { color: #8492a6; font-size: 13px; }.input-hint { margin-top: 7px; }.actions, .detail-actions, .detail-heading, .section-heading { align-items: center; display: flex; gap: 10px; }.section-heading { justify-content: space-between; margin-bottom: 14px; }.history-section { margin-bottom: 14px; }.mq-history-table { width: 100%; }.detail-heading { color: #66758c; justify-content: space-between; margin-bottom: 14px; }.payload-search { width: 250px; }.message-payload { color: #253858; font-family: Consolas, Monaco, monospace; font-size: 12px; line-height: 18px; margin: 0; max-height: 72px; overflow: auto; white-space: pre-wrap; word-break: break-word; }.preview-output { background: #1f2d35; color: #d8e2ea; max-height: 360px; overflow: auto; padding: 14px; white-space: pre-wrap; word-break: break-word; }@media (max-width: 900px) { .mq-page-heading, .heading-actions, .detail-actions, .detail-heading, .section-heading { align-items: flex-start; flex-direction: column; }.config-alert, .payload-search { min-width: 0; width: 100%; }.form-grid { grid-template-columns: 1fr; } }
 </style>
