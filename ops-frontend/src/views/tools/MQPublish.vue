@@ -22,7 +22,7 @@
       <el-table v-loading="loading" :data="items" class="data-table mq-history-table">
         <el-table-column prop="id" label="批次" width="80" align="center" />
         <el-table-column prop="exchange_name" label="Exchange" width="190" show-overflow-tooltip />
-        <el-table-column prop="routing_key" label="Routing Key" width="310" show-overflow-tooltip />
+        <el-table-column prop="routing_key" label="Routing Key" min-width="500" show-overflow-tooltip />
         <el-table-column label="消息" width="240"><template slot-scope="{row}">{{ messageSummary(row) }}</template></el-table-column>
         <el-table-column label="间隔" width="80" align="center"><template slot-scope="{row}">{{ row.interval_seconds }}s</template></el-table-column>
         <el-table-column label="状态" width="100" align="center"><template slot-scope="{row}"><el-tag size="mini" :type="statusType(row.status)">{{ statusLabel(row.status) }}</el-tag></template></el-table-column>
