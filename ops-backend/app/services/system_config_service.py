@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import re
 
 from cryptography.fernet import Fernet, InvalidToken
 from sqlalchemy.orm import Session
@@ -23,6 +24,12 @@ DINGTALK_KEYS = {
     "webhook": "dingtalk.webhook",
     "secret": "dingtalk.secret",
 }
+SLOW_QUERY_REPORT_KEYS = {
+    "weekly_report_recipients": "slow_query.weekly_report_recipients",
+    "weekly_report_day": "slow_query.weekly_report_day",
+    "weekly_report_time": "slow_query.weekly_report_time",
+}
+SLOW_QUERY_REPORT_DAYS = {"mon", "tue", "wed", "thu", "fri", "sat", "sun"}
 
 
 def _cipher() -> Fernet:
@@ -77,6 +84,33 @@ def get_notification_config(db: Session) -> dict:
             "secret": _secret(values, DINGTALK_KEYS["secret"]),
         },
     }
+
+
+def get_slow_query_weekly_report_recipients(db: Session) -> list[str]:
+    values = _values(db)
+    return [item.strip() for item in _plain(
+        values, SLOW_QUERY_REPORT_KEYS["weekly_report_recipients"]
+    ).split(",") if item.strip()]
+
+
+def get_slow_query_weekly_report_config(db: Session) -> dict:
+    values = _values(db)
+    day = _plain(values, SLOW_QUERY_REPORT_KEYS["weekly_report_day"], "mon")
+    report_time = _plain(values, SLOW_QUERY_REPORT_KEYS["weekly_report_time"], "10:00")
+    return {
+        "weekly_report_recipients": _plain(values, SLOW_QUERY_REPORT_KEYS["weekly_report_recipients"]),
+        "weekly_report_day": day if day in SLOW_QUERY_REPORT_DAYS else "mon",
+        "weekly_report_time": report_time if re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", report_time) else "10:00",
+    }
+
+
+def save_slow_query_weekly_report_config(db: Session, data, user_id: int) -> dict:
+    values = _values(db)
+    _save(db, values, SLOW_QUERY_REPORT_KEYS["weekly_report_recipients"], data.weekly_report_recipients, user_id)
+    _save(db, values, SLOW_QUERY_REPORT_KEYS["weekly_report_day"], data.weekly_report_day, user_id)
+    _save(db, values, SLOW_QUERY_REPORT_KEYS["weekly_report_time"], data.weekly_report_time, user_id)
+    db.commit()
+    return get_slow_query_weekly_report_config(db)
 
 
 def notification_channel_available(db: Session, recipients: list[str]) -> bool:

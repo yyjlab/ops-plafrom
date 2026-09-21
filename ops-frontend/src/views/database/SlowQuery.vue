@@ -152,10 +152,13 @@
       <section class="governance-section">
         <div class="section-heading">
           <div><h3>当前{{ distributionDimension === 'group' ? '项目组' : '负责人' }}处理分布</h3><span>统计近 30 天仍活跃的慢 SQL，用于识别团队负载、待认领和积压</span></div>
-          <el-radio-group v-model="distributionDimension" size="small">
-            <el-radio-button label="group">按项目组</el-radio-button>
-            <el-radio-button label="owner">按负责人</el-radio-button>
-          </el-radio-group>
+          <div class="distribution-actions">
+            <el-button v-if="isAdmin" icon="el-icon-message" size="small" @click="openWeeklyReportConfig">周报设置</el-button>
+            <el-radio-group v-model="distributionDimension" size="small">
+              <el-radio-button label="group">按项目组</el-radio-button>
+              <el-radio-button label="owner">按负责人</el-radio-button>
+            </el-radio-group>
+          </div>
         </div>
         <div v-loading="loading" class="distribution-list desktop-table">
           <div v-for="row in distributionRows" :key="distributionDimension === 'group' ? row.project_group : row.owner" class="distribution-row">
@@ -347,6 +350,33 @@
         </el-table-column>
       </el-table>
     </el-dialog>
+
+    <el-dialog title="慢 SQL 治理周报" :visible.sync="weeklyReportConfigVisible" width="520px" append-to-body>
+      <el-form label-position="top" size="small">
+        <el-form-item label="收件邮箱">
+          <el-input v-model.trim="weeklyReportConfig.weekly_report_recipients" placeholder="多个邮箱用逗号分隔；留空则不发送" />
+        </el-form-item>
+        <el-form-item label="发送时间">
+          <div class="weekly-report-schedule">
+            <el-select v-model="weeklyReportConfig.weekly_report_day" placeholder="选择日期">
+              <el-option label="每周一" value="mon" />
+              <el-option label="每周二" value="tue" />
+              <el-option label="每周三" value="wed" />
+              <el-option label="每周四" value="thu" />
+              <el-option label="每周五" value="fri" />
+              <el-option label="每周六" value="sat" />
+              <el-option label="每周日" value="sun" />
+            </el-select>
+            <el-time-select v-model="weeklyReportConfig.weekly_report_time" :picker-options="weeklyReportTimeOptions" placeholder="选择时间" />
+          </div>
+        </el-form-item>
+        <p class="sync-window-tip">按北京时间发送近 30 天活跃慢 SQL 的项目组处理分布。需先在系统配置中启用并配置 SMTP。</p>
+      </el-form>
+      <span slot="footer">
+        <el-button @click="weeklyReportConfigVisible = false">取消</el-button>
+        <el-button type="primary" icon="el-icon-check" :loading="savingWeeklyReportConfig" @click="saveWeeklyReportConfig">保存</el-button>
+      </span>
+    </el-dialog>
   </div>
 </template>
 
@@ -355,6 +385,7 @@ import * as echarts from 'echarts'
 import Pagination from '@/components/Pagination'
 import {
   getSlowQueries, getSlowQueryDetail, getSlowQueryFilters, getSlowQueryGovernanceSummary, getSlowQueryOverview,
+  getSlowQueryWeeklyReportConfig, updateSlowQueryWeeklyReportConfig,
   refreshSlowQueryProjectGroups,
   createSlowQueryExportRun, downloadSlowQueryExportRun, getSlowQueryExportRuns,
   getSlowQuerySyncRuns, getSlowQueryTrend, startSlowQuerySync, updateSlowQueryGovernance
@@ -379,6 +410,9 @@ export default {
       trendMetric: 'event_count', chart: null, pollTimer: null, exportPollTimer: null, pageDestroyed: false,
       detailVisible: false, detail: {}, governance: { status: 'pending', project_group: '', owner: '', remark: '' },
       syncRunsVisible: false, syncRuns: [], exportRunsVisible: false, exportRuns: [],
+      weeklyReportConfigVisible: false, savingWeeklyReportConfig: false,
+      weeklyReportConfig: { weekly_report_recipients: '', weekly_report_day: 'mon', weekly_report_time: '10:00' },
+      weeklyReportTimeOptions: { start: '00:00', step: '00:05', end: '23:55' },
       syncDialogVisible: false, syncForm: { mode: 'recent', window: [] }
     }
   },
@@ -484,6 +518,32 @@ export default {
       getSlowQueryFilters().then(res => {
         this.filterOptions = { instances: [], databases: [], owners: [], project_groups: [], ...(res.data || {}) }
       })
+    },
+    openWeeklyReportConfig() {
+      if (!this.isAdmin) return
+      getSlowQueryWeeklyReportConfig().then(res => {
+        const config = res.data || {}
+        this.weeklyReportConfig = {
+          weekly_report_recipients: config.weekly_report_recipients || '',
+          weekly_report_day: config.weekly_report_day || 'mon',
+          weekly_report_time: config.weekly_report_time || '10:00'
+        }
+        this.weeklyReportConfigVisible = true
+      })
+    },
+    saveWeeklyReportConfig() {
+      if (this.savingWeeklyReportConfig) return
+      this.savingWeeklyReportConfig = true
+      updateSlowQueryWeeklyReportConfig(this.weeklyReportConfig).then(res => {
+        const config = res.data || {}
+        this.weeklyReportConfig = {
+          weekly_report_recipients: config.weekly_report_recipients || '',
+          weekly_report_day: config.weekly_report_day || 'mon',
+          weekly_report_time: config.weekly_report_time || '10:00'
+        }
+        this.$message.success(res.msg || '慢 SQL 治理周报设置已保存')
+        this.weeklyReportConfigVisible = false
+      }).finally(() => { this.savingWeeklyReportConfig = false })
     },
     search() {
       this.query.page = 1
@@ -803,6 +863,9 @@ export default {
 
 <style scoped>
 .slow-query-page { color: #303b4f; }
+.distribution-actions { align-items: center; display: flex; gap: 8px; }
+.weekly-report-schedule { display: grid; gap: 10px; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+.weekly-report-schedule .el-select, .weekly-report-schedule .el-date-editor { width: 100%; }
 .slow-query-heading { gap: 24px; }
 .view-tabs { margin-bottom: 14px; }
 .view-tabs ::v-deep .el-tabs__header { margin-bottom: 0; }
@@ -893,7 +956,8 @@ h4 { color: #33415c; font-size: 14px; margin: 18px 0 9px; }
 
 @media (max-width: 900px) {
   .slow-query-page { padding: 14px; }
-  .slow-query-heading, .heading-actions, .section-heading { align-items: stretch; flex-direction: column; }
+  .slow-query-heading, .heading-actions, .section-heading, .distribution-actions { align-items: stretch; flex-direction: column; }
+  .weekly-report-schedule { grid-template-columns: 1fr; }
   .heading-actions { gap: 9px; width: 100%; }
   .heading-actions .el-button { min-height: 40px; width: 100%; }
   .freshness { max-width: none; text-align: left; }

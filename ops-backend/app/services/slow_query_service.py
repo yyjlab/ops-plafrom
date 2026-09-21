@@ -53,6 +53,15 @@ def _integer(value: Any, default: int = 0) -> int:
         return default
 
 
+def _format_duration(seconds: float) -> str:
+    value = max(0.0, float(seconds or 0))
+    if value >= 3600:
+        return f"{value / 3600:.1f} 小时"
+    if value >= 60:
+        return f"{value / 60:.1f} 分钟"
+    return f"{value:.1f} 秒"
+
+
 def _database_key(value: str | None) -> str:
     return str(value or "").strip().lower()
 
@@ -1205,6 +1214,65 @@ class SlowQueryReportService:
                 "effects_page_size": effects_page_size,
                 "comparison_days": 7,
                 "comparison_basis": "每次保存已解决状态的治理时间",
+            }
+        finally:
+            db.close()
+
+    def weekly_project_group_distribution(self) -> dict[str, Any]:
+        """Return only the active project-group backlog needed for the weekly email."""
+        db = SessionLocal()
+        try:
+            now = beijing_now()
+            active_days = min(30, settings.slow_query_retention_days)
+            start = datetime.combine(
+                now.date() - timedelta(days=active_days - 1), time.min
+            )
+            active_stats = db.query(
+                SlowQueryEvent.fingerprint_id.label("fingerprint_id"),
+                func.count(SlowQueryEvent.id).label("event_count"),
+                func.coalesce(func.sum(SlowQueryEvent.query_time), 0).label("total_query_time"),
+            ).filter(SlowQueryEvent.occurred_at >= start).group_by(
+                SlowQueryEvent.fingerprint_id
+            ).subquery()
+            rows = db.query(
+                SlowQueryFingerprint.project_group,
+                SlowQueryFingerprint.governance_status,
+                active_stats.c.event_count,
+                active_stats.c.total_query_time,
+            ).join(active_stats, active_stats.c.fingerprint_id == SlowQueryFingerprint.id).all()
+            summary = {status: 0 for status in ("pending", "processing", "resolved", "ignored")}
+            summary["unassigned_group_count"] = 0
+            groups: dict[str, dict[str, Any]] = {}
+            for project_group, status, _event_count, total_query_time in rows:
+                status = status or "pending"
+                if status in summary:
+                    summary[status] += 1
+                group_name = str(project_group or "").strip() or "未分配项目组"
+                if group_name == "未分配项目组" and status in ("pending", "processing"):
+                    summary["unassigned_group_count"] += 1
+                group = groups.setdefault(group_name, {
+                    "project_group": group_name, "total": 0, "pending": 0, "processing": 0,
+                    "resolved": 0, "ignored": 0, "total_query_time": 0.0,
+                })
+                group["total"] += 1
+                if status in ("pending", "processing", "resolved", "ignored"):
+                    group[status] += 1
+                group["total_query_time"] += float(total_query_time or 0)
+            items = sorted(
+                groups.values(),
+                key=lambda item: (item["pending"] + item["processing"], item["total_query_time"]),
+                reverse=True,
+            )
+            for item in items:
+                item["total_query_time"] = round(item["total_query_time"], 2)
+                item["total_query_time_label"] = _format_duration(item["total_query_time"])
+            return {
+                "generated_at": format_datetime(now),
+                "window_start": format_datetime(start),
+                "window_end": format_datetime(now),
+                "active_days": active_days,
+                "summary": summary,
+                "groups": items,
             }
         finally:
             db.close()

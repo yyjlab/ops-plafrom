@@ -1,11 +1,22 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
+from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.core.deps import require_slow_query_access, require_system_admin
+from app.core.deps import get_db, require_slow_query_access, require_system_admin
 from app.schemas.common import ApiResponse
-from app.schemas.slow_query import SlowQueryExportRequest, SlowQueryGovernanceUpdate, SlowQueryManualSyncRequest
+from app.schemas.slow_query import (
+    SlowQueryExportRequest,
+    SlowQueryGovernanceUpdate,
+    SlowQueryManualSyncRequest,
+    SlowQueryWeeklyReportConfigUpdate,
+)
 from app.services.slow_query_service import SlowQueryExportService, SlowQueryReportService, SlowQuerySyncService
+from app.services.system_config_service import (
+    get_slow_query_weekly_report_config,
+    save_slow_query_weekly_report_config,
+)
+from app.services.slow_query_scheduler import schedule_weekly_governance_report
 
 router = APIRouter(prefix="/api/v1/database/slow-queries", tags=["数据库 - 慢 SQL"])
 
@@ -67,6 +78,25 @@ def governance_summary(
 @router.get("/filters")
 def filters(_=Depends(require_slow_query_access)):
     return ApiResponse.ok(data=SlowQueryReportService().filters())
+
+
+@router.get("/weekly-report-config")
+def weekly_report_config(db: Session = Depends(get_db), _=Depends(require_system_admin)):
+    return ApiResponse.ok(data=get_slow_query_weekly_report_config(db))
+
+
+@router.put("/weekly-report-config")
+def update_weekly_report_config(
+    data: SlowQueryWeeklyReportConfigUpdate,
+    db: Session = Depends(get_db),
+    current_user=Depends(require_system_admin),
+):
+    config = save_slow_query_weekly_report_config(db, data, current_user.id)
+    schedule_weekly_governance_report(config)
+    return ApiResponse.ok(
+        data=config,
+        msg="慢 SQL 治理周报设置已保存",
+    )
 
 
 @router.post("/project-group-refresh")
