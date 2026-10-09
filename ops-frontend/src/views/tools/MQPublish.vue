@@ -78,7 +78,7 @@ export default {
       form: {
         exchange_name: 'amq.default',
         routing_key: '',
-        headers_json: '{}',
+        headers_json: '',
         payload_mode: 'raw',
         message_template: '',
         messages_content: '',
