@@ -31,7 +31,7 @@
 
       <section class="login-panel" aria-label="平台登录">
         <div class="login-panel-header">
-          <p>WELCOME BACK</p>
+          <p>WELCOME LOGIN</p>
           <h2>欢迎登录</h2>
           <span>{{ loginMode === 'password' ? '使用平台账号继续工作' : '请用钉钉扫码登录，登录后自动关联你的钉钉身份。' }}</span>
         </div>
@@ -58,7 +58,7 @@
         <div v-else class="dingtalk-pane">
           <div class="dingtalk-icon"><i class="el-icon-mobile-phone" /></div>
           <strong>钉钉扫码登录</strong>
-          <p>点击后会跳到钉钉授权页；授权完成后自动回到本页。</p>
+          <p>点击后会跳到钉钉授权页；授权完成后进入后台。</p>
           <el-button :loading="dingtalkLoading" type="primary" class="login-submit dingtalk-submit" @click="startDingTalkLogin">钉钉扫码登录<i class="el-icon-right" /></el-button>
           <p class="dingtalk-help">若提示无权限，请联系管理员确认钉钉应用可见范围。</p>
         </div>

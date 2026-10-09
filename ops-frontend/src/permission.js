@@ -10,6 +10,21 @@ NProgress.configure({ showSpinner: false }) // NProgress Configuration
 
 const whiteList = ['/login'] // no redirect whitelist
 
+function consumeDingTalkCallback() {
+  const prefix = '#/login?'
+  const hash = window.location.hash
+  if (!hash.startsWith(prefix)) return null
+
+  const params = new URLSearchParams(hash.slice(prefix.length))
+  const token = params.get('dingtalk_token')
+  if (!token) return null
+
+  const redirect = params.get('redirect') || '/'
+  const safeRedirect = redirect.startsWith('/') && !redirect.startsWith('//') && !redirect.includes('\\') ? redirect : '/'
+  window.history.replaceState(null, '', window.location.pathname + window.location.search)
+  return { token, redirect: safeRedirect }
+}
+
 router.beforeEach(async(to, from, next) => {
   // start progress bar
   NProgress.start()
@@ -18,6 +33,8 @@ router.beforeEach(async(to, from, next) => {
   document.title = getPageTitle(to.meta.title)
 
   // determine whether the user has logged in
+  const dingtalkCallback = consumeDingTalkCallback()
+  if (dingtalkCallback) await store.dispatch('user/loginWithToken', dingtalkCallback.token)
   const hasToken = getToken()
 
   if (hasToken) {
@@ -44,13 +61,13 @@ router.beforeEach(async(to, from, next) => {
 
           // hack method to ensure that addRoutes is complete
           // set the replace: true, so the navigation will not leave a history record
-          next({ ...to, replace: true })
+          next({ ...to, path: dingtalkCallback ? dingtalkCallback.redirect : to.path, replace: true })
           // next()
         } catch (error) {
           // remove token and go to login page to re-login
           await store.dispatch('user/resetToken')
           Message.error(error || 'Has Error')
-          next(`/login?redirect=${to.path}`)
+          next('/login')
           NProgress.done()
         }
       }
@@ -63,7 +80,7 @@ router.beforeEach(async(to, from, next) => {
       next()
     } else {
       // other pages that do not have permission to access are redirected to the login page.
-      next(`/login?redirect=${to.path}`)
+      next('/login')
       NProgress.done()
     }
   }

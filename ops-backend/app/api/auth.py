@@ -136,10 +136,11 @@ def _create_dingtalk_user(db: Session, union_id: str, display_name: str) -> User
 
 def _login_redirect(**params: str) -> RedirectResponse:
     redirect_uri = urlsplit(settings.dingtalk_login_redirect_uri)
+    login_path = f"/login?{urlencode(params)}"
     if not redirect_uri.scheme or not redirect_uri.netloc:
-        return RedirectResponse("/#/login", status_code=302)
+        return RedirectResponse(f"/#{login_path}" if "dingtalk_token" in params else login_path, status_code=302)
     base_url = urlunsplit((redirect_uri.scheme, redirect_uri.netloc, "/", "", ""))
-    return RedirectResponse(f"{base_url}#/login?{urlencode(params)}", status_code=302)
+    return RedirectResponse(f"{base_url}#{login_path}" if "dingtalk_token" in params else f"{base_url.rstrip('/')}{login_path}", status_code=302)
 
 
 def _clear_state_cookie(response: RedirectResponse) -> RedirectResponse:
