@@ -24,6 +24,7 @@ class User(AuditColumns, Base):
     username = Column(String(50), unique=True, nullable=False)
     password = Column(String(255), nullable=False)
     real_name = Column(String(100), default="")
+    dingtalk_union_id = Column(String(128), unique=True, nullable=True)
     is_disabled = Column(Integer, default=1)  # 1=启用, 0=禁用
     last_login_time = Column(DateTime, nullable=True)
     last_login_ip = Column(String(50), default="")

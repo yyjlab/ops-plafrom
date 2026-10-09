@@ -23,6 +23,14 @@ class Settings(BaseSettings):
     secret_key: str = "change-me-in-production"
     token_expire_seconds: int = 86400
 
+    # DingTalk web login. Credentials are injected by the deployment environment.
+    dingtalk_login_enabled: bool = False
+    dingtalk_login_client_id: str = ""
+    dingtalk_login_client_secret: str = ""
+    dingtalk_login_redirect_uri: str = ""
+    dingtalk_login_state_ttl_seconds: int = 600
+    dingtalk_login_timeout_seconds: int = 10
+
     # 首个系统管理员仅在数据库尚无用户时创建。
     initial_admin_username: str = ""
     initial_admin_password: str = ""

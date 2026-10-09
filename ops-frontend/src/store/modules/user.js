@@ -19,6 +19,11 @@ const actions = {
       setToken(response.data.token)
     })
   },
+  loginWithToken({ commit }, token) {
+    commit('SET_TOKEN', token)
+    setToken(token)
+    return Promise.resolve()
+  },
   getInfo({ commit }) {
     return getProfile().then(response => {
       const data = response.data

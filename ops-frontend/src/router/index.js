@@ -14,7 +14,7 @@ const allUsers = ['system_admin', 'normal_user']
 
 export const asyncRoutes = [
   {
-    path: '/', component: Layout, redirect: '/application-services/services', hidden: true, meta: { roles: allUsers }
+    path: '/', component: Layout, redirect: '/application-services/release-dashboard', hidden: true, meta: { roles: allUsers }
   },
   {
     path: '/application-services', component: Layout, name: 'ApplicationServices', redirect: '/application-services/services', alwaysShow: true,

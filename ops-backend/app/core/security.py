@@ -27,3 +27,15 @@ def decode_access_token(token: str) -> str | None:
         return payload.get("sub")
     except JWTError:
         return None
+
+
+def create_temporary_token(payload: dict, expires_in_seconds: int) -> str:
+    expires_at = datetime.now(timezone.utc) + timedelta(seconds=expires_in_seconds)
+    return jwt.encode({**payload, "exp": expires_at}, settings.secret_key, algorithm="HS256")
+
+
+def decode_temporary_token(token: str) -> dict | None:
+    try:
+        return jwt.decode(token, settings.secret_key, algorithms=["HS256"])
+    except JWTError:
+        return None

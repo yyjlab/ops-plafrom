@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS `user` (
   `username` VARCHAR(50) NOT NULL COMMENT '登录用户名',
   `password` VARCHAR(255) NOT NULL COMMENT '密码哈希值，不保存明文密码',
   `real_name` VARCHAR(100) NOT NULL DEFAULT '' COMMENT '用户姓名或显示名称',
+  `dingtalk_union_id` VARCHAR(128) DEFAULT NULL COMMENT '钉钉用户唯一标识，仅用于扫码登录',
   `is_disabled` TINYINT NOT NULL DEFAULT 1 COMMENT '是否启用：1启用 0禁用',
   `last_login_time` DATETIME DEFAULT NULL COMMENT '最近一次登录时间',
   `last_login_ip` VARCHAR(50) NOT NULL DEFAULT '' COMMENT '最近一次登录客户端 IP',
@@ -30,7 +31,8 @@ CREATE TABLE IF NOT EXISTS `user` (
   `update_user` BIGINT DEFAULT NULL COMMENT '更新人',
   `update_time` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
   PRIMARY KEY (`id`),
-  UNIQUE KEY `uk_user_username` (`username`)
+  UNIQUE KEY `uk_user_username` (`username`),
+  UNIQUE KEY `uk_user_dingtalk_union_id` (`dingtalk_union_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='用户表';
 
 CREATE TABLE IF NOT EXISTS `user_role` (
