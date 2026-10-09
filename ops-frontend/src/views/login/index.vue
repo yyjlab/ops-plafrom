@@ -113,6 +113,11 @@ export default {
     const dingtalkErrors = {
       not_configured: '钉钉登录尚未配置',
       invalid_state: '钉钉登录已失效，请重新扫码',
+      invalid_code: '钉钉授权码已过期或已使用，请重新扫码',
+      client_credentials_invalid: '钉钉应用凭据校验失败，请联系管理员检查 Client ID 或 Client Secret',
+      token_exchange_failed: '钉钉授权码兑换失败，请重新扫码；持续失败请联系管理员检查应用配置',
+      profile_failed: '无法读取钉钉身份信息，请联系管理员检查应用权限和成员可见范围',
+      missing_identity: '未获取到钉钉身份信息，请联系管理员检查应用权限',
       authorize_failed: '钉钉授权失败，请稍后重试',
       disabled: '账号已被禁用，请联系系统管理员'
     }

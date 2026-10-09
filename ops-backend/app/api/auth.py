@@ -82,8 +82,8 @@ def dingtalk_callback(
         identity = dingtalk_auth_service.exchange_code(code)
         response = _login_with_dingtalk_identity(request, db, state_data, identity)
     except dingtalk_auth_service.DingTalkAuthError as exc:
-        logger.warning("DingTalk callback failed: reason=%s", str(exc))
-        response = _login_redirect(dingtalk_error="authorize_failed")
+        logger.warning("DingTalk callback failed: reason=%s", exc.reason)
+        response = _login_redirect(dingtalk_error=exc.reason)
     return _clear_state_cookie(response)
 
 
