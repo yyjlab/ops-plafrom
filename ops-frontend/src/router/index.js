@@ -29,7 +29,7 @@ export const asyncRoutes = [
       { path: 'test', name: 'ContainerTestMenu', component: () => import('@/views/containers/TestPods'), meta: { title: '测试环境', icon: 'test-system', roles: allUsers }},
       { path: 'pre', name: 'ContainerPre', component: () => import('@/views/containers/PrePods'), meta: { title: '预发环境', icon: 'network', roles: allUsers }},
       { path: 'prod', name: 'ContainerProd', component: () => import('@/views/containers/ProdPods'), meta: { title: '生产环境', icon: 'desktop', roles: allUsers }},
-      { path: 'workloads', name: 'WorkloadManagement', component: () => import('@/views/containers/WorkloadManagement'), meta: { title: '工作负载管理', icon: 'manage', roles: adminOnly }}
+      { path: 'workloads', name: 'WorkloadManagement', component: () => import('@/views/containers/WorkloadManagement'), meta: { title: '生产工作负载管理', icon: 'manage', roles: adminOnly }}
     ]
   },
   {

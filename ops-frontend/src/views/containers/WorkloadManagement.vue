@@ -2,7 +2,7 @@
   <div class="page-shell workload-page">
     <div class="page-heading">
       <div>
-        <h2>工作负载管理</h2>
+        <h2>生产工作负载管理</h2>
         <p>仅管理生产环境 default 命名空间下的无状态工作负载</p>
       </div>
       <el-button icon="el-icon-refresh" :loading="loading" @click="loadAll">刷新</el-button>
