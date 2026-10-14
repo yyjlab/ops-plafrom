@@ -55,6 +55,8 @@ class Settings(BaseSettings):
     jenkins_prod_backend_interval_seconds: int = 60
     k8s_prod_namespace: str = "default"
     k8s_prod_rollout_timeout_seconds: int = 600
+    k8s_workload_max_replicas: int = 20
+    k8s_workload_operation_timeout_seconds: int = 180
 
     # Huawei Cloud SWR settings for production image releases.
     huawei_swr_ak: str = ""
@@ -146,6 +148,20 @@ class Settings(BaseSettings):
     def validate_slow_query_db_batch_size(cls, value: int) -> int:
         if not 100 <= value <= 5000:
             raise ValueError("SLOW_QUERY_DB_BATCH_SIZE 必须在 100 到 5000 之间")
+        return value
+
+    @field_validator("k8s_workload_max_replicas")
+    @classmethod
+    def validate_k8s_workload_max_replicas(cls, value: int) -> int:
+        if not 1 <= value <= 1000:
+            raise ValueError("K8S_WORKLOAD_MAX_REPLICAS 必须在 1 到 1000 之间")
+        return value
+
+    @field_validator("k8s_workload_operation_timeout_seconds")
+    @classmethod
+    def validate_k8s_workload_operation_timeout(cls, value: int) -> int:
+        if not 30 <= value <= 3600:
+            raise ValueError("K8S_WORKLOAD_OPERATION_TIMEOUT_SECONDS 必须在 30 到 3600 之间")
         return value
 
     @field_validator("slow_query_export_max_rows")

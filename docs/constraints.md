@@ -12,7 +12,7 @@
 | 事务 | 失败不留下半完成写入，清理不误删待关联数据 | 明确事务边界、异常 rollback、finally close；孤立父记录清理前 flush 待写子记录 | 失败路径测试、同步事务回归测试、数据库状态检查 |
 | 长流程 | 批次由逐项终态汇总 | 原子状态更新、完成时间、终态不回退 | 批次详情、执行日志、状态转换测试 |
 | Jenkins | 触发成功不等于构建成功；构建只能按 queue ID 归属 | 分别保存 queue/build URL，按 queue ID 精确关联并轮询明确 result | queue ID、Jenkins URL、构建号、批次明细 |
-| Kubernetes | 发布成功要求 Deployment 与 Pod 就绪 | generation、replica、Pod readiness、超时联合判定 | 发布日志、Pod 明细、Deployment 状态 |
+| Kubernetes | 发布成功要求 Deployment 与 Pod 就绪；工作负载写操作仅限单个生产 `default` Deployment | generation、replica、Pod readiness、超时联合判定；服务名强确认、管理员后端鉴权、无批量接口 | 发布日志、Pod 明细、Deployment 状态、工作负载操作记录 |
 | MQ | broker 接收不等于消费成功 | 逐项 publisher confirm；不隐式重试 | MQ 批次计数、失败原因、审计记录 |
 | 调度 | 一个计划只执行一次 | 生产后端单实例；扩容前引入分布式协调 | Compose 副本数、启动日志、任务日志 |
 | 云同步 | 快照时间表示实际采集批次时间 | 同步服务写入批次采集时间，不用列表查询时间冒充 | 数据更新时间、同步日志、数据样本 |

@@ -37,6 +37,14 @@ GET /health
 - 批次耗时异常：分别比较批次创建、每项触发、Jenkins 开始/完成、Kubernetes 开始/完成和批次终态时间，避免用最后一次人工刷新时间作为完成时间。
 - 需要止损时，“停止后续下发”不会终止已触发构建，也不会回滚已更新服务；后续处置需单独授权。
 
+## 生产工作负载操作
+
+- “工作负载管理”仅操作生产集群 `default` 命名空间下单个 Deployment；不提供全量重启或批量扩缩容。
+- 操作提交后先在页面“最近操作”确认目标 Deployment、操作人、类型和状态，再观察后端日志中的 `Workload operation` 记录。
+- `success` 要求 Kubernetes 的 generation 已被观察到，期望、副本、就绪和可用副本均满足目标，且 Pod 已全部就绪；“请求已提交”不代表完成。
+- `failed` 应查看操作记录中的失败原因及对应后端日志。常见原因是 kubeconfig/权限、目标 Deployment 不存在、Pod 未就绪或等待超时。
+- `interrupted` 表示后端在操作等待期间重启，平台无法确认最终外部状态。必须先到 Kubernetes 核对 Deployment 后，才能重新发起操作。
+
 ## 调度与数据时间
 
 - 启动日志应能确认哪些 scheduler 和 job 已注册。

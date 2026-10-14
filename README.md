@@ -33,6 +33,7 @@
 | 应用 | 发布看板 | 按服务显示最近一次预发/生产发布结果。 |
 | 容器 | Pod 查询 | 查询测试、预发、生产 Pod；支持应用名和状态筛选。 |
 | 容器 | Pod 明细与日志 | 查看状态、重启次数、节点、镜像、运行时长、CPU/内存 Request/Limit，以及多容器日志。 |
+| 容器 | 工作负载管理 | 仅系统管理员可管理生产环境 `default` 命名空间的单个 Deployment，支持滚动更新、扩缩容、就绪等待与操作记录。 |
 | 资源 | 云服务器 | 同步与查询华为云 ECS 资源清单。 |
 | 资源 | 闲置主机发现 | 依据近 30 天 CPU、内存平均利用率识别候选闲置主机，支持确认与 30 天隐藏周期。 |
 | 数据库 | 慢 SQL 治理 | LTS 每日/管理员手动同步、SQL 指纹归类、趋势与 Top 排行、性能明细、最近原始 SQL 定位样本复制、项目组/负责人协作和治理成效。 |
@@ -124,7 +125,7 @@ ops-platform/
 | --- | --- | --- |
 | 数据库 | `DB_HOST`、`DB_PORT`、`DB_USER`、`DB_PASSWORD`、`DB_NAME` | 平台唯一业务库。 |
 | 认证 | `SECRET_KEY`、`TOKEN_EXPIRE_SECONDS`、`INITIAL_ADMIN_*` | JWT 签名和首次管理员初始化。 |
-| Kubernetes | `K8S_KUBECONFIG_TEST/PRE/PROD`、`K8S_PROD_NAMESPACE` | 各环境 Pod 查询与生产后端发布。 |
+| Kubernetes | `K8S_KUBECONFIG_TEST/PRE/PROD`、`K8S_PROD_NAMESPACE`、`K8S_WORKLOAD_*` | 各环境 Pod 查询、生产后端发布与受限工作负载操作。 |
 | Jenkins | `JENKINS_PRE_*`、`JENKINS_PROD_*` | 预发/生产 Jenkins 调用与下发间隔。 |
 | SWR | `HUAWEI_SWR_*` | 生产后端从 SWR 查询最新镜像 Tag。 |
 | 华为云资源 | `HUAWEI_ECS_*`、`HUAWEI_IDLE_*` | ECS 清单、CES 指标与闲置识别。 |

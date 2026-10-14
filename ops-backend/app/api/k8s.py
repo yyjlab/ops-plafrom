@@ -1,11 +1,79 @@
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Path, Query
+from sqlalchemy.orm import Session
 
-from app.core.deps import get_current_user
+from app.core.config import settings
+from app.core.deps import get_current_user, get_db, require_system_admin
 from app.schemas.common import ApiResponse
+from app.schemas.workload import WorkloadConfirmation, WorkloadScaleRequest
 from app.services.k8s_service import K8sService
+from app.services import workload_service
 
 router = APIRouter(prefix="/api/v1/containers", tags=["容器"])
 _ENVIRONMENTS = {"test", "pre", "prod"}
+
+
+@router.get("/workloads")
+def list_workloads(_=Depends(require_system_admin)):
+    try:
+        workloads = workload_service.list_workloads()
+        return ApiResponse.ok(data={
+            "environment": "prod",
+            "namespace": workload_service.PROD_WORKLOAD_NAMESPACE,
+            "max_replicas": settings.k8s_workload_max_replicas,
+            "items": workloads,
+        })
+    except Exception as exc:
+        return ApiResponse.error(str(exc))
+
+
+@router.get("/workloads/operations")
+def list_workload_operations(
+    limit: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db),
+    _=Depends(require_system_admin),
+):
+    return ApiResponse.ok(data={"items": workload_service.list_operations(db, limit)})
+
+
+@router.post("/workloads/{deployment_name}/restart")
+def restart_workload(
+    data: WorkloadConfirmation,
+    deployment_name: str = Path(min_length=1, max_length=253, pattern=r"^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"),
+    db: Session = Depends(get_db),
+    current_user=Depends(require_system_admin),
+):
+    try:
+        operation = workload_service.create_restart_operation(
+            db,
+            deployment_name,
+            data.confirmation_name,
+            current_user,
+        )
+        return ApiResponse.ok(data=workload_service.operation_dict(operation))
+    except (ValueError, RuntimeError) as exc:
+        db.rollback()
+        return ApiResponse.error(str(exc))
+
+
+@router.post("/workloads/{deployment_name}/scale")
+def scale_workload(
+    data: WorkloadScaleRequest,
+    deployment_name: str = Path(min_length=1, max_length=253, pattern=r"^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"),
+    db: Session = Depends(get_db),
+    current_user=Depends(require_system_admin),
+):
+    try:
+        operation = workload_service.create_scale_operation(
+            db,
+            deployment_name,
+            data.confirmation_name,
+            data.target_replicas,
+            current_user,
+        )
+        return ApiResponse.ok(data=workload_service.operation_dict(operation))
+    except (ValueError, RuntimeError) as exc:
+        db.rollback()
+        return ApiResponse.error(str(exc))
 
 
 @router.get("/{environment}/pods")

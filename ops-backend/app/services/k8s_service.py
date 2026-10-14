@@ -1,4 +1,6 @@
 import logging
+import time
+from datetime import datetime, timezone
 from typing import Any
 
 from app.core.config import settings
@@ -177,13 +179,36 @@ class K8sService:
             if exc.status == 404:
                 return self._missing_deployment_health(deployment_name, namespace)
             raise RuntimeError(f"读取 Deployment 失败：{exc.reason}") from exc
+        except Exception as exc:
+            logger.exception(
+                "Kubernetes Deployment query failed environment=%s namespace=%s deployment=%s",
+                self.env,
+                namespace,
+                deployment_name,
+            )
+            raise RuntimeError("读取 Deployment 失败，请检查 Kubernetes 集群连接和权限") from exc
 
         containers = deployment.spec.template.spec.containers or []
         if not containers:
             raise RuntimeError(f"Deployment {deployment_name} 没有容器配置")
         main_container = containers[0]
         selector = deployment_label_selector(deployment.spec.selector)
-        pods = v1.list_namespaced_pod(namespace=namespace, label_selector=selector, _request_timeout=30).items
+        try:
+            pods = v1.list_namespaced_pod(
+                namespace=namespace,
+                label_selector=selector,
+                _request_timeout=30,
+            ).items
+        except ApiException as exc:
+            raise RuntimeError(f"读取 Deployment Pod 状态失败：{exc.reason}") from exc
+        except Exception as exc:
+            logger.exception(
+                "Kubernetes Deployment Pod query failed environment=%s namespace=%s deployment=%s",
+                self.env,
+                namespace,
+                deployment_name,
+            )
+            raise RuntimeError("读取 Deployment Pod 状态失败，请检查 Kubernetes 集群连接和权限") from exc
         pod_items, restart_count, ready_count, abnormal_reasons = [], 0, 0, []
         abnormal_waiting = {"CrashLoopBackOff", "ImagePullBackOff", "ErrImagePull", "CreateContainerConfigError", "CreateContainerError", "RunContainerError"}
         for pod in pods:
@@ -192,11 +217,15 @@ class K8sService:
             is_ready = bool(container_status and container_status.ready)
             restarts = container_status.restart_count if container_status else 0
             reason = ""
+            scheduling_issue = self._pod_scheduling_issue(pod)
             if container_status and container_status.state:
                 if container_status.state.waiting:
                     reason = container_status.state.waiting.reason or ""
                 elif container_status.state.terminated:
                     reason = container_status.state.terminated.reason or ""
+            if scheduling_issue:
+                reason = "Unschedulable"
+                abnormal_reasons.append(f"Pod {pod.metadata.name} 调度失败：{scheduling_issue}")
             if pod.status.phase == "Failed" or reason in abnormal_waiting:
                 abnormal_reasons.append(reason or pod.status.phase)
             restart_count += restarts
@@ -240,6 +269,7 @@ class K8sService:
         else:
             health_status, health_label, health_type, detail = "deploying", "发布中", "warning", f"更新 {updated}/{desired}，就绪 {ready_replicas}/{desired}，可用 {available}/{desired}，当前副本 {replicas}，不可用 {unavailable}"
         return {
+            "deployment_name": deployment.metadata.name,
             "deployment_found": True,
             "namespace": namespace,
             "container_name": main_container.name,
@@ -250,6 +280,8 @@ class K8sService:
             "available_replicas": available,
             "replicas": replicas,
             "unavailable_replicas": unavailable,
+            "generation": generation,
+            "observed_generation": observed_generation,
             "ready_pods": ready_count,
             "pod_count": len(pod_items),
             "restart_count": restart_count,
@@ -263,6 +295,7 @@ class K8sService:
     @staticmethod
     def _missing_deployment_health(deployment_name: str, namespace: str) -> dict[str, Any]:
         return {
+            "deployment_name": deployment_name,
             "deployment_found": False,
             "namespace": namespace,
             "container_name": "",
@@ -273,6 +306,8 @@ class K8sService:
             "available_replicas": 0,
             "replicas": 0,
             "unavailable_replicas": 0,
+            "generation": 0,
+            "observed_generation": 0,
             "ready_pods": 0,
             "pod_count": 0,
             "restart_count": 0,
@@ -283,9 +318,107 @@ class K8sService:
             "pods": [],
         }
 
+    def list_deployment_workloads(self, namespace: str) -> list[dict[str, Any]]:
+        """Return Deployment state only for an explicitly selected namespace."""
+        try:
+            deployments = self.apps_api().list_namespaced_deployment(namespace=namespace, _request_timeout=30).items
+        except ApiException as exc:
+            raise RuntimeError(f"读取 Deployment 列表失败：{exc.reason}") from exc
+        except Exception as exc:
+            logger.exception(
+                "Kubernetes Deployment list query failed environment=%s namespace=%s",
+                self.env,
+                namespace,
+            )
+            raise RuntimeError("读取 Deployment 列表失败，请检查 Kubernetes 集群连接和权限") from exc
+        workloads = []
+        for deployment in deployments:
+            name = deployment.metadata.name
+            workloads.append(self.get_deployment_health(name, namespace=namespace))
+        return sorted(workloads, key=lambda item: item["deployment_name"])
+
+    def restart_deployment(self, deployment_name: str, namespace: str):
+        """Restart exactly one Deployment by changing its pod-template annotation."""
+        restarted_at = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+        body = {
+            "spec": {
+                "template": {
+                    "metadata": {
+                        "annotations": {"ops.shunhs.cn/restarted-at": restarted_at}
+                    }
+                }
+            }
+        }
+        try:
+            return self.apps_api().patch_namespaced_deployment(
+                name=deployment_name,
+                namespace=namespace,
+                body=body,
+                _request_timeout=30,
+            )
+        except ApiException as exc:
+            if exc.status == 404:
+                raise RuntimeError(f"未找到 Deployment：{deployment_name}") from exc
+            raise RuntimeError(f"发起 Deployment 滚动更新失败：{exc.reason}") from exc
+
+    def scale_deployment(self, deployment_name: str, namespace: str, target_replicas: int):
+        """Scale exactly one Deployment to an already validated replica count."""
+        try:
+            return self.apps_api().patch_namespaced_deployment(
+                name=deployment_name,
+                namespace=namespace,
+                body={"spec": {"replicas": target_replicas}},
+                _request_timeout=30,
+            )
+        except ApiException as exc:
+            if exc.status == 404:
+                raise RuntimeError(f"未找到 Deployment：{deployment_name}") from exc
+            raise RuntimeError(f"调整 Deployment 副本失败：{exc.reason}") from exc
+
+    def wait_for_deployment_rollout(
+        self,
+        deployment_name: str,
+        namespace: str,
+        expected_generation: int,
+        expected_replicas: int,
+        timeout_seconds: int,
+    ) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout_seconds
+        last_health: dict[str, Any] | None = None
+        while time.monotonic() < deadline:
+            health = self.get_deployment_health(deployment_name, namespace=namespace)
+            last_health = health
+            if not health["deployment_found"]:
+                raise RuntimeError(f"等待期间未找到 Deployment：{deployment_name}")
+            if health["generation"] > expected_generation:
+                raise RuntimeError("Deployment 已被后续变更覆盖，本次操作停止追踪")
+            if (
+                health["generation"] == expected_generation
+                and health["observed_generation"] >= expected_generation
+                and health["desired_replicas"] == expected_replicas
+                and health["health_status"] == "healthy"
+            ):
+                return health
+            time.sleep(5)
+        if last_health:
+            detail = last_health["health_detail"]
+        else:
+            detail = "未获取到 Deployment 状态"
+        raise RuntimeError(f"Deployment {deployment_name} 在 {timeout_seconds} 秒内未完成操作（{detail}）")
+
     @staticmethod
     def _simplify_image(image: str) -> str:
         return image.split("/")[-1] if "/" in image else image
+
+    @staticmethod
+    def _pod_scheduling_issue(pod: Any) -> str:
+        """Return Kubernetes scheduler feedback, including insufficient-node-resource details."""
+        for condition in pod.status.conditions or []:
+            if condition.type != "PodScheduled" or str(condition.status).lower() == "true":
+                continue
+            if condition.reason == "Unschedulable":
+                return (condition.message or condition.reason)[:500]
+        return ""
 
     @staticmethod
     def _format_container_resources(containers: list[Any], resource_name: str) -> str:

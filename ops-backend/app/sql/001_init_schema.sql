@@ -342,6 +342,29 @@ CREATE TABLE IF NOT EXISTS `mq_publish_item` (
   KEY `idx_mq_publish_item_status` (`status`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='MQ消息批量投递明细';
 
+CREATE TABLE IF NOT EXISTS `workload_operation` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT COMMENT '工作负载操作主键',
+  `operation_type` VARCHAR(20) NOT NULL COMMENT 'restart/scale',
+  `deployment_name` VARCHAR(253) NOT NULL COMMENT 'Deployment 名称',
+  `namespace` VARCHAR(63) NOT NULL DEFAULT 'default' COMMENT '固定操作命名空间',
+  `status` VARCHAR(20) NOT NULL DEFAULT 'queued' COMMENT 'queued/running/success/failed/interrupted',
+  `previous_replicas` INT DEFAULT NULL COMMENT '操作前期望副本数',
+  `target_replicas` INT DEFAULT NULL COMMENT '扩缩容目标副本数',
+  `expected_generation` BIGINT DEFAULT NULL COMMENT '本次写入后的 Deployment generation',
+  `message` TEXT NOT NULL COMMENT '操作进度或失败原因',
+  `created_by` BIGINT NOT NULL COMMENT '发起人用户主键',
+  `created_name` VARCHAR(50) NOT NULL DEFAULT '' COMMENT '发起人账号',
+  `started_at` DATETIME DEFAULT NULL COMMENT '开始执行时间',
+  `finished_at` DATETIME DEFAULT NULL COMMENT '完成时间',
+  `create_user` BIGINT DEFAULT NULL COMMENT '创建人',
+  `create_time` DATETIME DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+  `update_user` BIGINT DEFAULT NULL COMMENT '更新人',
+  `update_time` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+  PRIMARY KEY (`id`),
+  KEY `idx_workload_operation_deployment_status` (`deployment_name`, `status`),
+  KEY `idx_workload_operation_create_time` (`create_time`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='生产工作负载单项操作记录';
+
 CREATE TABLE IF NOT EXISTS `slow_query_fingerprint` (
   `id` BIGINT NOT NULL AUTO_INCREMENT,
   `fingerprint` VARCHAR(64) NOT NULL COMMENT '实例、数据库和归一化 SQL 的 SHA-256',

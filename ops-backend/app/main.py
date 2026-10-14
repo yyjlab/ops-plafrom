@@ -13,7 +13,7 @@ from app.db.init_db import init_db
 from app.db.session import SessionLocal
 from app.models.audit import OperationLog
 from app.models.user import User
-from app.services import audit_scheduler, resource_scheduler, slow_query_scheduler, task_service
+from app.services import audit_scheduler, resource_scheduler, slow_query_scheduler, task_service, workload_service
 from app.services.mq_publish_service import recover_interrupted_batches
 from app.services.slow_query_service import SlowQueryExportService
 
@@ -38,6 +38,7 @@ _configure_app_logging()
 async def lifespan(_: FastAPI):
     init_db()
     recover_interrupted_batches()
+    workload_service.recover_interrupted_operations()
     recovered_exports = SlowQueryExportService.recover_interrupted_runs()
     if recovered_exports:
         logger.warning("Marked %s interrupted slow-query export runs as failed", recovered_exports)

@@ -3,6 +3,8 @@ __pycache__
 app/__pycache__
 .idea
 test*
+!tests/
+!tests/test_*.py
 .vscode
 .env.*
 !.env.*.example

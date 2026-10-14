@@ -1,0 +1,210 @@
+<template>
+  <div class="page-shell workload-page">
+    <div class="page-heading">
+      <div>
+        <h2>工作负载管理</h2>
+        <p>仅管理生产环境 default 命名空间下的 Deployment</p>
+      </div>
+      <el-button icon="el-icon-refresh" :loading="loading" @click="loadAll">刷新</el-button>
+    </div>
+
+    <div class="workload-scope">
+      <span><b>环境</b>生产</span>
+      <span><b>命名空间</b>default</span>
+      <span><b>操作范围</b>单个 Deployment</span>
+      <span><b>副本上限</b>{{ maxReplicas }}</span>
+    </div>
+
+    <div class="page-toolbar">
+      <el-input v-model.trim="keyword" clearable prefix-icon="el-icon-search" placeholder="搜索服务名、Deployment 或镜像" @keyup.enter.native="loadWorkloads" />
+      <el-button type="primary" icon="el-icon-search" :loading="loading" @click="loadWorkloads">查询</el-button>
+    </div>
+
+    <el-table v-loading="loading" :data="filteredWorkloads" row-key="deployment_name" class="data-table workload-table" empty-text="暂无 Deployment 数据">
+      <el-table-column prop="deployment_name" label="Deployment" min-width="210" show-overflow-tooltip />
+      <el-table-column label="状态" width="130" align="center">
+        <template slot-scope="{ row }">
+          <el-tooltip :disabled="row.health_status === 'healthy'" :content="row.health_detail" placement="top">
+            <span class="workload-status" :class="`is-${row.health_status}`"><i />{{ workloadStatusLabel(row.health_status) }}</span>
+          </el-tooltip>
+        </template>
+      </el-table-column>
+      <el-table-column label="实例数（就绪/期望）" width="190" align="center">
+        <template slot-scope="{ row }">{{ row.ready_replicas }} / {{ row.desired_replicas }}</template>
+      </el-table-column>
+      <el-table-column label="当前镜像" min-width="300" show-overflow-tooltip>
+        <template slot-scope="{ row }"><span class="workload-image">{{ row.current_image || '-' }}</span></template>
+      </el-table-column>
+      <el-table-column label="操作" width="190" fixed="right" align="center">
+        <template slot-scope="{ row }">
+          <el-button type="text" :disabled="hasActiveOperation(row.deployment_name)" @click="openRestart(row)">滚动更新</el-button>
+          <el-button type="text" :disabled="hasActiveOperation(row.deployment_name)" @click="openScale(row)">扩缩容</el-button>
+        </template>
+      </el-table-column>
+    </el-table>
+
+    <div v-if="!loading" class="workload-mobile-list">
+      <div v-for="row in filteredWorkloads" :key="row.deployment_name" class="workload-mobile-item">
+        <div class="workload-mobile-title"><strong>{{ row.deployment_name }}</strong><span class="workload-status" :class="`is-${row.health_status}`"><i />{{ workloadStatusLabel(row.health_status) }}</span></div>
+        <p class="workload-mobile-image">{{ row.current_image || '-' }}</p>
+        <div class="workload-mobile-stats"><span>副本 {{ row.ready_replicas }} / {{ row.desired_replicas }}</span><span>可用 {{ row.available_replicas }}</span></div>
+        <p v-if="row.health_status !== 'healthy'" class="workload-mobile-detail">{{ row.health_detail }}</p>
+        <div class="workload-mobile-actions">
+          <el-button size="small" :disabled="hasActiveOperation(row.deployment_name)" @click="openRestart(row)">滚动更新</el-button>
+          <el-button size="small" type="primary" :disabled="hasActiveOperation(row.deployment_name)" @click="openScale(row)">扩缩容</el-button>
+        </div>
+      </div>
+    </div>
+
+    <section class="operation-section">
+      <div class="section-heading"><div><h3>最近操作</h3><span>操作提交后自动刷新状态；后端重启导致未确认的操作会标记为已中断。</span></div></div>
+      <el-table v-loading="operationLoading" :data="operations" class="data-table operation-table" empty-text="暂无操作记录">
+        <el-table-column prop="deployment_name" label="Deployment" min-width="180" show-overflow-tooltip />
+        <el-table-column label="类型" width="110"><template slot-scope="{ row }">{{ operationTypeLabel(row.operation_type) }}</template></el-table-column>
+        <el-table-column label="副本变化" width="145"><template slot-scope="{ row }">{{ replicaChange(row) }}</template></el-table-column>
+        <el-table-column label="结果" width="105"><template slot-scope="{ row }"><el-tag :type="operationStatusType(row.status)" size="small">{{ operationStatusLabel(row.status) }}</el-tag></template></el-table-column>
+        <el-table-column prop="message" label="执行信息" min-width="280" show-overflow-tooltip />
+        <el-table-column prop="created_name" label="操作人" width="130" show-overflow-tooltip />
+        <el-table-column prop="create_time" label="发起时间" width="165" />
+        <el-table-column prop="finished_at" label="完成时间" width="165" />
+      </el-table>
+    </section>
+
+    <el-dialog title="确认滚动更新" :visible.sync="restartVisible" width="480px" append-to-body :close-on-click-modal="false" @closed="resetRestart">
+      <div class="confirm-scope"><span>环境</span><b>生产</b><span>命名空间</span><b>default</b></div>
+      <p>将仅滚动更新 Deployment <strong>{{ selectedWorkload.deployment_name }}</strong> 管理的 Pod，不会影响其他服务。</p>
+      <el-form label-position="top"><el-form-item :label="`请输入服务名 ${selectedWorkload.deployment_name} 以确认`"><el-input v-model.trim="restartForm.confirmation_name" autocomplete="off" /></el-form-item></el-form>
+      <span slot="footer"><el-button @click="restartVisible = false">取消</el-button><el-button type="danger" :loading="submitting" :disabled="restartForm.confirmation_name !== selectedWorkload.deployment_name" @click="submitRestart">确认滚动更新</el-button></span>
+    </el-dialog>
+
+    <el-dialog title="确认扩缩容" :visible.sync="scaleVisible" width="480px" append-to-body :close-on-click-modal="false" @closed="resetScale">
+      <div class="confirm-scope"><span>环境</span><b>生产</b><span>命名空间</span><b>default</b></div>
+      <p>Deployment <strong>{{ selectedWorkload.deployment_name }}</strong> 当前期望副本为 <strong>{{ selectedWorkload.desired_replicas }}</strong>。</p>
+      <el-form label-position="top">
+        <el-form-item label="目标副本数"><el-input-number v-model="scaleForm.target_replicas" :min="1" :max="maxReplicas" controls-position="right" /></el-form-item>
+        <el-form-item :label="`请输入服务名 ${selectedWorkload.deployment_name} 以确认`"><el-input v-model.trim="scaleForm.confirmation_name" autocomplete="off" /></el-form-item>
+      </el-form>
+      <span slot="footer"><el-button @click="scaleVisible = false">取消</el-button><el-button type="primary" :loading="submitting" :disabled="scaleForm.confirmation_name !== selectedWorkload.deployment_name" @click="submitScale">确认调整副本</el-button></span>
+    </el-dialog>
+  </div>
+</template>
+
+<script>
+import { getWorkloadOperations, getWorkloads, restartWorkload, scaleWorkload } from '@/api/k8s'
+
+export default {
+  name: 'WorkloadManagement',
+  data() {
+    return {
+      loading: false,
+      operationLoading: false,
+      submitting: false,
+      keyword: '',
+      workloads: [],
+      operations: [],
+      maxReplicas: 20,
+      refreshTimer: null,
+      restartVisible: false,
+      scaleVisible: false,
+      selectedWorkload: {},
+      restartForm: { confirmation_name: '' },
+      scaleForm: { confirmation_name: '', target_replicas: 1 }
+    }
+  },
+  computed: {
+    filteredWorkloads() {
+      const keyword = this.keyword.toLowerCase()
+      if (!keyword) return this.workloads
+      return this.workloads.filter(row => `${row.deployment_name} ${row.current_image}`.toLowerCase().includes(keyword))
+    }
+  },
+  created() { this.loadAll() },
+  beforeDestroy() { clearTimeout(this.refreshTimer) },
+  methods: {
+    loadAll() { this.loadWorkloads(); this.loadOperations() },
+    loadWorkloads() {
+      this.loading = true
+      return getWorkloads().then(res => {
+        this.workloads = res.data.items || []
+        this.maxReplicas = res.data.max_replicas || 20
+      }).finally(() => { this.loading = false })
+    },
+    loadOperations() {
+      this.operationLoading = true
+      return getWorkloadOperations({ limit: 20 }).then(res => {
+        this.operations = res.data.items || []
+        this.scheduleRefresh()
+      }).finally(() => { this.operationLoading = false })
+    },
+    scheduleRefresh() {
+      clearTimeout(this.refreshTimer)
+      if (this.operations.some(item => ['queued', 'running'].includes(item.status))) {
+        this.refreshTimer = setTimeout(() => this.loadAll(), 5000)
+      }
+    },
+    hasActiveOperation(deploymentName) { return this.operations.some(item => item.deployment_name === deploymentName && ['queued', 'running'].includes(item.status)) },
+    openRestart(row) { this.selectedWorkload = row; this.restartVisible = true },
+    openScale(row) { this.selectedWorkload = row; this.scaleForm.target_replicas = row.desired_replicas || 1; this.scaleVisible = true },
+    resetRestart() { this.restartForm = { confirmation_name: '' }; this.selectedWorkload = {} },
+    resetScale() { this.scaleForm = { confirmation_name: '', target_replicas: 1 }; this.selectedWorkload = {} },
+    submitRestart() {
+      this.submitting = true
+      restartWorkload(this.selectedWorkload.deployment_name, this.restartForm).then(() => {
+        this.$message.success('滚动更新已提交，正在等待 Pod 就绪')
+        this.restartVisible = false
+        this.loadAll()
+      }).finally(() => { this.submitting = false })
+    },
+    submitScale() {
+      this.submitting = true
+      scaleWorkload(this.selectedWorkload.deployment_name, this.scaleForm).then(() => {
+        this.$message.success('扩缩容已提交，正在等待副本就绪')
+        this.scaleVisible = false
+        this.loadAll()
+      }).finally(() => { this.submitting = false })
+    },
+    replicaChange(row) { return row.operation_type === 'scale' ? `${row.previous_replicas === null ? '-' : row.previous_replicas} → ${row.target_replicas}` : (row.previous_replicas === null ? '-' : row.previous_replicas) },
+    operationTypeLabel(value) { return value === 'scale' ? '扩缩容' : '滚动更新' },
+    workloadStatusLabel(value) { return ({ healthy: '运行中', deploying: '更新中', abnormal: '异常', image_mismatch: '镜像异常', not_found: '未找到' })[value] || '未知' },
+    operationStatusLabel(value) { return ({ queued: '等待执行', running: '执行中', success: '完成', failed: '失败', interrupted: '已中断' })[value] || value },
+    operationStatusType(value) { return ({ queued: 'info', running: 'warning', success: 'success', failed: 'danger', interrupted: 'info' })[value] || 'info' }
+  }
+}
+</script>
+
+<style lang="scss" scoped>
+.workload-page { min-width: 0; }
+.workload-scope { display: flex; flex-wrap: wrap; gap: 12px 28px; margin: 18px 0; color: #52657f; font-size: 13px; }
+.workload-scope b { margin-right: 8px; color: #253858; }
+.workload-page .page-toolbar ::v-deep .el-input { width: 320px; }
+.workload-table { width: 100%; }
+.workload-status { display: inline-flex; align-items: center; gap: 7px; color: #52657f; font-size: 13px; white-space: nowrap; }
+.workload-status i { width: 8px; height: 8px; border: 1px solid currentColor; border-radius: 50%; }
+.workload-status.is-healthy { color: #47a447; }
+.workload-status.is-deploying { color: #d99a19; }
+.workload-status.is-abnormal, .workload-status.is-image_mismatch { color: #d9534f; }
+.workload-status.is-not_found { color: #8492a6; }
+.workload-image { color: #66758c; font-size: 13px; }
+.operation-section { margin-top: 28px; padding-top: 20px; border-top: 1px solid #e7edf5; }
+.section-heading { margin-bottom: 14px; }
+.section-heading h3 { margin: 0 0 6px; color: #253858; font-size: 16px; }
+.section-heading span { color: #8492a6; font-size: 13px; }
+.confirm-scope { display: flex; flex-wrap: wrap; gap: 6px 12px; margin-bottom: 14px; color: #66758c; font-size: 13px; }
+.confirm-scope b { color: #253858; }
+.confirm-scope span:nth-of-type(2) { margin-left: 12px; }
+.workload-mobile-list { display: none; }
+
+@media (max-width: 900px) {
+  .workload-page .page-toolbar ::v-deep .el-input { width: 100%; }
+  .workload-table { display: none; }
+  .workload-mobile-list { display: grid; gap: 10px; }
+  .workload-mobile-item { padding: 14px; border: 1px solid #e7edf5; border-radius: 6px; background: #fff; }
+  .workload-mobile-title, .workload-mobile-stats, .workload-mobile-actions { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .workload-mobile-title strong { min-width: 0; overflow: hidden; color: #253858; font-size: 15px; text-overflow: ellipsis; white-space: nowrap; }
+  .workload-mobile-image, .workload-mobile-detail { margin: 10px 0; overflow-wrap: anywhere; color: #66758c; font-size: 12px; line-height: 1.6; }
+  .workload-mobile-stats { justify-content: flex-start; color: #52657f; font-size: 13px; }
+  .workload-mobile-actions { justify-content: flex-end; }
+  .operation-table { font-size: 12px; }
+  .operation-table ::v-deep th, .operation-table ::v-deep td { padding: 8px 0; }
+}
+</style>
