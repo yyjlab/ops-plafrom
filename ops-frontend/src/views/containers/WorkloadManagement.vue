@@ -3,7 +3,7 @@
     <div class="page-heading">
       <div>
         <h2>工作负载管理</h2>
-        <p>仅管理生产环境 default 命名空间下的 Deployment</p>
+        <p>仅管理生产环境 default 命名空间下的无状态工作负载</p>
       </div>
       <el-button icon="el-icon-refresh" :loading="loading" @click="loadAll">刷新</el-button>
     </div>
@@ -11,17 +11,19 @@
     <div class="workload-scope">
       <span><b>环境</b>生产</span>
       <span><b>命名空间</b>default</span>
-      <span><b>操作范围</b>单个 Deployment</span>
-      <span><b>副本上限</b>{{ maxReplicas }}</span>
+      <span><b>操作范围</b>单个无状态工作负载</span>
+      <el-tooltip content="仅限制本页面手工调整时可设置的最大副本数，不代表服务当前副本数或 HPA 上限。" placement="top">
+        <span class="replica-limit"><b>允许最大副本数</b>{{ maxReplicas }}</span>
+      </el-tooltip>
     </div>
 
     <div class="page-toolbar">
-      <el-input v-model.trim="keyword" clearable prefix-icon="el-icon-search" placeholder="搜索服务名、Deployment 或镜像" @keyup.enter.native="loadWorkloads" />
+      <el-input v-model.trim="keyword" clearable prefix-icon="el-icon-search" placeholder="搜索服务名、工作负载名称或镜像" @keyup.enter.native="loadWorkloads" />
       <el-button type="primary" icon="el-icon-search" :loading="loading" @click="loadWorkloads">查询</el-button>
     </div>
 
-    <el-table v-loading="loading" :data="filteredWorkloads" row-key="deployment_name" class="data-table workload-table" empty-text="暂无 Deployment 数据">
-      <el-table-column prop="deployment_name" label="Deployment" min-width="210" show-overflow-tooltip />
+    <el-table v-loading="loading" :data="filteredWorkloads" row-key="deployment_name" class="data-table workload-table" empty-text="暂无无状态工作负载数据">
+      <el-table-column prop="deployment_name" label="工作负载名称" min-width="210" show-overflow-tooltip />
       <el-table-column label="状态" width="130" align="center">
         <template slot-scope="{ row }">
           <el-tooltip :disabled="row.health_status === 'healthy'" :content="row.health_detail" placement="top">
@@ -59,7 +61,7 @@
     <section class="operation-section">
       <div class="section-heading"><div><h3>最近操作</h3><span>操作提交后自动刷新状态；后端重启导致未确认的操作会标记为已中断。</span></div></div>
       <el-table v-loading="operationLoading" :data="operations" class="data-table operation-table" empty-text="暂无操作记录">
-        <el-table-column prop="deployment_name" label="Deployment" min-width="180" show-overflow-tooltip />
+        <el-table-column prop="deployment_name" label="工作负载名称" min-width="180" show-overflow-tooltip />
         <el-table-column label="类型" width="110"><template slot-scope="{ row }">{{ operationTypeLabel(row.operation_type) }}</template></el-table-column>
         <el-table-column label="副本变化" width="145"><template slot-scope="{ row }">{{ replicaChange(row) }}</template></el-table-column>
         <el-table-column label="结果" width="105"><template slot-scope="{ row }"><el-tag :type="operationStatusType(row.status)" size="small">{{ operationStatusLabel(row.status) }}</el-tag></template></el-table-column>
@@ -70,19 +72,19 @@
       </el-table>
     </section>
 
-    <el-dialog title="确认滚动更新" :visible.sync="restartVisible" width="480px" append-to-body :close-on-click-modal="false" @closed="resetRestart">
+    <el-dialog title="确认滚动更新" :visible.sync="restartVisible" width="480px" custom-class="workload-confirm-dialog" append-to-body :close-on-click-modal="false" @closed="resetRestart">
       <div class="confirm-scope"><span>环境</span><b>生产</b><span>命名空间</span><b>default</b></div>
-      <p>将仅滚动更新 Deployment <strong>{{ selectedWorkload.deployment_name }}</strong> 管理的 Pod，不会影响其他服务。</p>
-      <el-form label-position="top"><el-form-item :label="`请输入服务名 ${selectedWorkload.deployment_name} 以确认`"><el-input v-model.trim="restartForm.confirmation_name" autocomplete="off" /></el-form-item></el-form>
+      <p>将仅滚动更新无状态工作负载 <strong>{{ selectedWorkload.deployment_name }}</strong> 管理的 Pod，不会影响其他服务。</p>
+      <el-form label-position="top"><el-form-item :label="`请输入工作负载名称 ${selectedWorkload.deployment_name} 以确认`"><el-input v-model.trim="restartForm.confirmation_name" autocomplete="off" /></el-form-item></el-form>
       <span slot="footer"><el-button @click="restartVisible = false">取消</el-button><el-button type="danger" :loading="submitting" :disabled="restartForm.confirmation_name !== selectedWorkload.deployment_name" @click="submitRestart">确认滚动更新</el-button></span>
     </el-dialog>
 
-    <el-dialog title="确认扩缩容" :visible.sync="scaleVisible" width="480px" append-to-body :close-on-click-modal="false" @closed="resetScale">
+    <el-dialog title="确认扩缩容" :visible.sync="scaleVisible" width="480px" custom-class="workload-confirm-dialog" append-to-body :close-on-click-modal="false" @closed="resetScale">
       <div class="confirm-scope"><span>环境</span><b>生产</b><span>命名空间</span><b>default</b></div>
-      <p>Deployment <strong>{{ selectedWorkload.deployment_name }}</strong> 当前期望副本为 <strong>{{ selectedWorkload.desired_replicas }}</strong>。</p>
+      <p>无状态工作负载 <strong>{{ selectedWorkload.deployment_name }}</strong> 当前期望副本为 <strong>{{ selectedWorkload.desired_replicas }}</strong>。</p>
       <el-form label-position="top">
         <el-form-item label="目标副本数"><el-input-number v-model="scaleForm.target_replicas" :min="1" :max="maxReplicas" controls-position="right" /></el-form-item>
-        <el-form-item :label="`请输入服务名 ${selectedWorkload.deployment_name} 以确认`"><el-input v-model.trim="scaleForm.confirmation_name" autocomplete="off" /></el-form-item>
+        <el-form-item :label="`请输入工作负载名称 ${selectedWorkload.deployment_name} 以确认`"><el-input v-model.trim="scaleForm.confirmation_name" autocomplete="off" /></el-form-item>
       </el-form>
       <span slot="footer"><el-button @click="scaleVisible = false">取消</el-button><el-button type="primary" :loading="submitting" :disabled="scaleForm.confirmation_name !== selectedWorkload.deployment_name" @click="submitScale">确认调整副本</el-button></span>
     </el-dialog>
@@ -176,6 +178,7 @@ export default {
 .workload-page { min-width: 0; }
 .workload-scope { display: flex; flex-wrap: wrap; gap: 12px 28px; margin: 18px 0; color: #52657f; font-size: 13px; }
 .workload-scope b { margin-right: 8px; color: #253858; }
+.replica-limit { cursor: help; }
 .workload-page .page-toolbar ::v-deep .el-input { width: 320px; }
 .workload-table { width: 100%; }
 .workload-status { display: inline-flex; align-items: center; gap: 7px; color: #52657f; font-size: 13px; white-space: nowrap; }
@@ -204,7 +207,18 @@ export default {
   .workload-mobile-image, .workload-mobile-detail { margin: 10px 0; overflow-wrap: anywhere; color: #66758c; font-size: 12px; line-height: 1.6; }
   .workload-mobile-stats { justify-content: flex-start; color: #52657f; font-size: 13px; }
   .workload-mobile-actions { justify-content: flex-end; }
+  .workload-mobile-actions .el-button { flex: 1; min-width: 0; }
   .operation-table { font-size: 12px; }
   .operation-table ::v-deep th, .operation-table ::v-deep td { padding: 8px 0; }
+}
+</style>
+
+<style lang="scss">
+@media (max-width: 900px) {
+  .workload-confirm-dialog { width: calc(100% - 28px) !important; margin-top: 8vh !important; }
+  .workload-confirm-dialog .el-dialog__body { padding: 16px 20px; }
+  .workload-confirm-dialog .el-dialog__footer { padding: 12px 20px 20px; }
+  .workload-confirm-dialog .el-dialog__footer > span { display: flex; gap: 10px; }
+  .workload-confirm-dialog .el-dialog__footer .el-button { flex: 1; margin-left: 0; }
 }
 </style>
