@@ -35,5 +35,5 @@
 ## 文档与复盘
 
 - [ ] README / 架构 / 约束 / runbook 已按需更新
-- [ ] ExecPlan 已完成并归档，或本次不触发 ExecPlan
+- [ ] ExecPlan 已补齐结果与复盘，保留或归档按用户决定处理；或本次不触发 ExecPlan
 - 遗留风险与后续动作：

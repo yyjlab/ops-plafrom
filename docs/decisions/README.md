@@ -1,6 +1,6 @@
 # Architecture Decision Records
 
-ExecPlan 的 `Decision Log` 记录任务内取舍；会长期影响多个模块、接口、数据模型、部署或安全边界的决定，应另建 ADR。
+复杂或高风险任务的取舍记录在对应 ExecPlan 的 `Decision Log` 中，并随实施持续更新；简单改动保留在对话、提交说明或现有模块文档中。会长期影响多个模块、接口、数据模型、部署或安全边界的决定，应另建 ADR。
 
 ## 使用方式
 

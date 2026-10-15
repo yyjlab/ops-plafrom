@@ -1,13 +1,13 @@
 # ExecPlan 规范
 
-ExecPlan 仅在用户明确要求独立实施方案时使用，使不了解上下文的人仅凭仓库内容也能继续推进、验证和恢复。触发条件见 [AGENTS.md](AGENTS.md)。
+ExecPlan 用于复杂或高风险任务，也用于用户明确要求的实施方案。计划是持续更新的文档（living document），记录目标、上下文、里程碑、进度、发现、决策、验证和复盘，使不了解上下文的人仅凭仓库内容也能继续推进、验证和恢复。具体触发条件见 [AGENTS.md](AGENTS.md)；简单局部改动无需单独创建计划。
 
 ## 生命周期
 
-1. 用户明确要求后，在 `docs/exec-plans/active/YYYY-MM-DD-short-name.md` 创建计划。
+1. 按 `AGENTS.md` 判断任务触发 ExecPlan 后，在开始实现前于 `docs/exec-plans/active/YYYY-MM-DD-short-name.md` 创建计划。
 2. 实施期间持续更新 `Progress`、`Surprises`、`Decision Log` 和验证证据。
 3. 需求变化时先修订验收、范围和计划，再继续实现。
-4. 完成后填写 `Outcomes` 与复盘，将文件移动至 `docs/exec-plans/completed/`。
+4. 完成后填写 `Outcomes` 与复盘，由用户决定是否保留或归档至 `docs/exec-plans/completed/`。
 5. 若形成长期规则，同步更新 `AGENTS.md`、架构、约束、验证或运行手册。
 
 ## 计划粒度

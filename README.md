@@ -58,7 +58,7 @@
 
 ```text
 ops-platform/
-├── AGENTS.md                       # Agent 工作契约、安全边界和完成定义
+├── AGENTS.md                       # 开发协作规则、安全边界和完成定义
 ├── CLAUDE.md                       # Claude Code 对 AGENTS.md 的原生导入入口
 ├── ARCHITECTURE.md                 # 系统架构与关键工作流
 ├── PLANS.md                        # 复杂任务 ExecPlan 规范
@@ -88,23 +88,23 @@ ops-platform/
     └── package.json
 ```
 
-## 开发协作（Harness）
+## 开发协作与工程规范
 
-本仓库采用 `目标/验收 → 决策 → 架构与约束 → 小步实现 → 验证 → 运行观测 → 复盘 → 更新约束` 的工作闭环。开始修改前先阅读根目录规则，再读取目标子项目中距离代码最近的 `AGENTS.md` 和 `ARCHITECTURE.md`。
+本仓库的开发协作规则以 `AGENTS.md` 为入口，采用 `目标/验收 → 决策 → 架构与约束 → 小步实现 → 验证 → 运行观测 → 复盘 → 更新约束` 的工程工作闭环，用验收条件、验证证据和运行反馈追踪每项工作的结果。开始修改前先阅读根目录规则，再读取目标子项目中距离代码最近的 `AGENTS.md` 和 `ARCHITECTURE.md`。
 
 | 文档 | 用途 |
 | --- | --- |
-| [AGENTS.md](AGENTS.md) | 仓库级工作契约、高风险边界和完成定义。 |
-| [CLAUDE.md](CLAUDE.md) | Claude Code 兼容入口，通过原生导入复用同一份 Agent 约束。 |
+| [AGENTS.md](AGENTS.md) | 仓库级开发协作规则、高风险边界和完成定义。 |
+| [CLAUDE.md](CLAUDE.md) | Claude Code 兼容入口，通过原生导入复用 `AGENTS.md` 中的工程约束。 |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | 系统上下文、模块边界、关键数据流和部署约束。 |
-| [PLANS.md](PLANS.md) | 用户明确要求独立实施方案时使用的计划格式。 |
+| [PLANS.md](PLANS.md) | 复杂或高风险任务的 ExecPlan 格式与维护规范。 |
 | [docs/constraints.md](docs/constraints.md) | 长期不变量、保护措施及对应验证证据。 |
 | [docs/verification-guide.md](docs/verification-guide.md) | 按风险选择静态检查、测试、构建和人工验收。 |
 | [docs/code-review.md](docs/code-review.md) | Review 严重度、检查顺序和发布专项检查。 |
 | [docs/operations-runbook.md](docs/operations-runbook.md) | 上线后的观测、故障定位、停止与恢复边界。 |
 | [docs/decisions/README.md](docs/decisions/README.md) | 跨任务长期架构决策的 ADR 记录方式。 |
 
-需求、关键决策、验证证据和上线观察点默认留在对话、提交说明或最接近模块的既有文档中，不为单项功能创建按日期堆积的过程文档。只有需要独立交接的实施方案且用户明确要求时，才使用 `docs/exec-plans/`。
+简单局部改动的需求、关键决策、验证证据和上线观察点保留在对话、提交说明或最接近模块的既有文档中。复杂或高风险任务使用 `docs/exec-plans/` 下的 ExecPlan，持续记录目标、上下文、里程碑、进度、发现、决策、验证和复盘；同一任务持续更新同一份计划，避免按提交堆积过程文档。完成后由用户决定是否保留或归档。
 
 ## 技术栈
 
