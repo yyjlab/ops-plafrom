@@ -23,6 +23,15 @@
         <el-table-column prop="id" label="批次" width="80" align="center" />
         <el-table-column prop="exchange_name" label="Exchange" width="190" show-overflow-tooltip />
         <el-table-column prop="routing_key" label="Routing Key" min-width="500" show-overflow-tooltip />
+        <el-table-column label="Header" width="110" align="center">
+          <template slot-scope="{row}">
+            <el-popover v-if="formatHeaders(row.headers_json) !== '-'" placement="top" title="通用 Header" trigger="click">
+              <pre class="message-payload header-popover-content">{{ formatHeaders(row.headers_json) }}</pre>
+              <el-button slot="reference" type="text" size="mini">查看 Header</el-button>
+            </el-popover>
+            <span v-else>-</span>
+          </template>
+        </el-table-column>
         <el-table-column label="消息" width="240"><template slot-scope="{row}">{{ messageSummary(row) }}</template></el-table-column>
         <el-table-column label="间隔" width="80" align="center"><template slot-scope="{row}">{{ row.interval_seconds }}s</template></el-table-column>
         <el-table-column label="状态" width="100" align="center"><template slot-scope="{row}"><el-tag size="mini" :type="statusType(row.status)">{{ statusLabel(row.status) }}</el-tag></template></el-table-column>
@@ -35,6 +44,7 @@
     <el-dialog title="消息预览" :visible.sync="previewVisible" width="820px" append-to-body><p class="preview-count">共 {{ previewData.total_count }} 条消息，以下展示前 {{ (previewData.preview || []).length }} 条最终消息体。</p><pre class="preview-output">{{ (previewData.preview || []).join('\n') }}</pre><div slot="footer"><el-button @click="previewVisible = false">关闭</el-button><el-button type="danger" @click="previewVisible = false; publish()">确认投递</el-button></div></el-dialog>
     <el-dialog :title="`投递批次 #${detail.id || ''}`" :visible.sync="detailVisible" width="92%" append-to-body @close="closeDetail">
       <div class="detail-heading"><span>{{ detail.exchange_name }} · {{ detail.routing_key }} · 间隔 {{ detail.interval_seconds }} 秒</span><div class="detail-actions"><el-input v-model.trim="payloadKeyword" clearable size="mini" class="payload-search" placeholder="搜索消息内容" /><el-button v-if="canStop" size="mini" type="danger" icon="el-icon-video-pause" :loading="stopping" @click="stop">停止后续投递</el-button><el-button size="mini" icon="el-icon-refresh" :loading="detailLoading" @click="refreshDetail">刷新</el-button></div></div>
+      <div class="batch-headers"><span>通用 Header</span><pre class="message-payload batch-header-content">{{ formatHeaders(detail.headers_json) }}</pre></div>
       <el-table v-loading="detailLoading" :data="filteredDetailItems" max-height="520" class="data-table compact-table">
         <el-table-column prop="sequence" label="#" width="70" />
         <el-table-column label="消息内容" min-width="480"><template slot-scope="{row}"><pre class="message-payload">{{ row.payload }}</pre></template></el-table-column>
@@ -91,6 +101,12 @@ export default {
   created() { this.loadDefaults(); this.load() },
   beforeDestroy() { clearTimeout(this.refreshTimer); this.stopDetailRefresh() },
   methods: {
+    formatHeaders(value) {
+      if (value == null) return '-'
+      // Preserve JSON text so large numeric header values remain exact.
+      const headers = typeof value === 'string' ? value.trim() : JSON.stringify(value)
+      return !headers || /^\{\s*\}$/.test(headers) ? '-' : headers
+    },
     loadDefaults() { getMQPublishDefaults().then(res => { const data = res.data || {}; this.configured = data.configured; this.configMessage = data.message || ''; this.form.exchange_name = data.exchange_name || 'amq.default'; this.form.interval_seconds = data.interval_seconds || 0.5; this.form.delivery_mode = data.delivery_mode || 2 }) },
     load() { this.loading = true; getMQPublishBatches({ page: this.query.page, page_size: this.query.limit }).then(res => { this.items = res.data.items || []; this.total = res.data.total || 0; clearTimeout(this.refreshTimer); if (this.items.some(item => ['queued', 'running', 'stopping'].includes(item.status))) this.refreshTimer = setTimeout(this.load, 10000) }).finally(() => { this.loading = false }) },
     preview() { this.previewing = true; previewMQPublish(this.form).then(res => { this.previewData = res.data || {}; this.previewVisible = true }).finally(() => { this.previewing = false }) },
@@ -168,5 +184,7 @@ export default {
 </script>
 
 <style scoped>
+  .message-payload.header-popover-content { max-height: 280px; max-width: calc(100vw - 60px); width: 440px; }
+  .batch-headers { margin-bottom: 16px; min-width: 0; }.batch-headers > span { color: #66758c; display: block; font-size: 13px; margin-bottom: 8px; }.batch-headers .batch-header-content { background: #f6f8fb; border: 1px solid #e7edf5; border-radius: 4px; max-height: 180px; padding: 10px 12px; }
   .mq-page-heading { gap: 24px; }.heading-actions { align-items: center; display: flex; gap: 16px; }.config-alert { min-width: 340px; width: 420px; }.config-alert ::v-deep .el-alert__title { font-size: 13px; }.publish-form, .history-section { border-top: 1px solid #e7edf5; margin-top: 20px; padding-top: 20px; }.form-section-title, .section-heading h3 { color: #253858; font-size: 16px; font-weight: 600; margin: 0; }.form-grid { display: grid; gap: 18px; grid-template-columns: minmax(190px, 1fr) minmax(240px, 1.2fr) minmax(160px, .6fr) minmax(180px, .8fr); max-width: 1080px; }.form-grid ::v-deep .el-input-number { width: 100%; }.header-convert-button { margin-left: 10px; padding: 0; }.input-hint, .section-heading span, .preview-count { color: #8492a6; font-size: 13px; }.input-hint { margin-top: 7px; }.actions, .detail-actions, .detail-heading, .section-heading { align-items: center; display: flex; gap: 10px; }.section-heading { justify-content: space-between; margin-bottom: 14px; }.history-section { margin-bottom: 14px; }.mq-history-table { width: 100%; }.detail-heading { color: #66758c; justify-content: space-between; margin-bottom: 14px; }.payload-search { width: 250px; }.message-payload { color: #253858; font-family: Consolas, Monaco, monospace; font-size: 12px; line-height: 18px; margin: 0; max-height: 72px; overflow: auto; white-space: pre-wrap; word-break: break-word; }.preview-output { background: #1f2d35; color: #d8e2ea; max-height: 360px; overflow: auto; padding: 14px; white-space: pre-wrap; word-break: break-word; }@media (max-width: 900px) { .mq-page-heading, .heading-actions, .detail-actions, .detail-heading, .section-heading { align-items: flex-start; flex-direction: column; }.config-alert, .payload-search { min-width: 0; width: 100%; }.form-grid { grid-template-columns: 1fr; } }
 </style>
