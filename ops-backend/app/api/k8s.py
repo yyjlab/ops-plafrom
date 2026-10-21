@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.deps import get_current_user, get_db, require_system_admin
 from app.schemas.common import ApiResponse
-from app.schemas.workload import WorkloadConfirmation, WorkloadScaleRequest
+from app.schemas.workload import WorkloadConfirmation, WorkloadImageRequest, WorkloadScaleRequest
 from app.services.k8s_service import K8sService
 from app.services import workload_service
 
@@ -70,6 +70,35 @@ def scale_workload(
             data.target_replicas,
             current_user,
         )
+        return ApiResponse.ok(data=workload_service.operation_dict(operation))
+    except (ValueError, RuntimeError) as exc:
+        db.rollback()
+        return ApiResponse.error(str(exc))
+
+
+@router.get("/workloads/{deployment_name}/image-versions")
+def image_versions(
+    deployment_name: str = Path(min_length=1, max_length=253, pattern=r"^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"),
+    container_name: str = Query("", max_length=253),
+    offset: int = Query(0, ge=0),
+    keyword: str = Query("", max_length=128, pattern=r"^[a-zA-Z0-9_.-]*$"),
+    _=Depends(require_system_admin),
+):
+    try:
+        return ApiResponse.ok(data=workload_service.workload_image_versions(deployment_name, container_name, offset, keyword))
+    except (ValueError, RuntimeError) as exc:
+        return ApiResponse.error(str(exc))
+
+
+@router.post("/workloads/{deployment_name}/image")
+def change_image(
+    data: WorkloadImageRequest,
+    deployment_name: str = Path(min_length=1, max_length=253, pattern=r"^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"),
+    db: Session = Depends(get_db),
+    current_user=Depends(require_system_admin),
+):
+    try:
+        operation = workload_service.create_image_operation(db, deployment_name, data, current_user)
         return ApiResponse.ok(data=workload_service.operation_dict(operation))
     except (ValueError, RuntimeError) as exc:
         db.rollback()

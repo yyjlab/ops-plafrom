@@ -1,0 +1,141 @@
+// Run against a local frontend; all API requests are fulfilled with synthetic data.
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const path = require('node:path')
+const { chromium } = require('playwright')
+
+const baseURL = process.env.WORKLOAD_PREVIEW_URL || 'http://127.0.0.1:9093'
+assert.equal(new URL(baseURL).hostname, '127.0.0.1')
+const digest = 'sha256:' + 'a'.repeat(64)
+const oldImage = 'swr.example/prod/orders:pro12'
+const targetImage = `swr.example/prod/orders:pro11@${digest}`
+const workload = {
+  deployment_name: 'orders-api', current_image: oldImage, health_status: 'healthy', health_detail: '副本已全部就绪',
+  ready_replicas: 3, desired_replicas: 3, available_replicas: 3,
+  containers: [{ name: 'api', image: oldImage }, { name: 'metrics', image: 'swr.example/prod/metrics:pro12' }]
+}
+const tags = [
+  { tag: '202610201100', updated_at: '2026-10-20 11:00:00', digest, selectable: true, is_current: false },
+  { tag: 'pro12', updated_at: '2026-10-19 11:00:00', digest, selectable: true, is_current: true },
+  { tag: 'pro11', updated_at: '2026-10-18 11:00:00', digest, selectable: true, is_current: false }
+]
+
+async function verifyPolling() {
+  const source = fs.readFileSync(path.join(__dirname, '../src/views/containers/WorkloadManagement.vue'), 'utf8')
+  const code = source.split('<script>')[1].split('</script>')[0].replace(/^import .+$/gm, '').replace('export default', 'return')
+  const make = (readOperations, timer, readVersions = () => {}) => {
+    const component = new Function('getWorkloadOperations', 'getWorkloads', 'setTimeout', 'clearTimeout', 'getWorkloadImageVersions', code)(
+      readOperations, () => Promise.resolve({ data: { items: [] } }), timer, () => {}, readVersions)
+    const page = component.data()
+    Object.entries(component.methods).forEach(([key, method]) => { page[key] = method.bind(page) })
+    return { page, component }
+  }
+  let resolve, timers = 0
+  const { page, component } = make(() => new Promise(done => { resolve = done }), () => { timers++ })
+  const request = page.loadAll()
+  component.beforeDestroy.call(page)
+  resolve({ data: { items: [{ status: 'running' }] } })
+  await request
+  assert.equal(timers, 0, 'destroyed pages must not recreate polling')
+  const failed = make(() => Promise.reject(new Error('simulated timeout')), () => { timers++ })
+  await failed.page.loadAll()
+  assert.equal(timers, 1, 'read failure must schedule another poll')
+  let resolveVersions
+  const late = make(() => {}, () => {}, () => new Promise(done => { resolveVersions = done }))
+  late.page.imageVisible = true
+  late.page.selectedWorkload = workload
+  const pendingVersions = late.page.loadImageVersions()
+  late.page.closeImage()
+  late.page.imageVisible = false
+  resolveVersions({ data: { items: tags, container_name: 'api' } })
+  await pendingVersions
+  assert.deepEqual(late.page.versions, [], 'closed dialogs must ignore late version responses')
+}
+
+async function run() {
+  const browser = await chromium.launch({ headless: true, channel: process.env.PLAYWRIGHT_CHANNEL || 'msedge' })
+  try {
+    for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 1000 }, { width: 320, height: 900 }]) {
+      const context = await browser.newContext({ viewport })
+      const auth = fs.readFileSync(path.join(__dirname, '../src/utils/auth.js'), 'utf8').match(/^const TokenKey = '([^']+)'/m)[1]
+      await context.addCookies([{ name: auth, value: 'synthetic-local-session', url: baseURL }])
+      let operations = [], writes = []
+      await context.route('**/*', async route => {
+        const url = new URL(route.request().url())
+        if (url.origin !== baseURL) return route.abort()
+        if (!url.pathname.includes('/api/')) return route.continue()
+        let data
+        if (url.pathname.endsWith('/auth/profile')) data = { id: 1, username: 'local-review', display_name: '本地验证', roles: ['system_admin'] }
+        else if (url.pathname.endsWith('/workloads')) data = { items: [workload], max_replicas: 20 }
+        else if (url.pathname.endsWith('/workloads/operations')) data = { items: operations }
+        else if (url.pathname.endsWith('/image-versions')) {
+          const container = url.searchParams.get('container_name') || ''
+          data = { resource_version: '12', deployment_uid: 'uid', paused: false, containers: workload.containers,
+            container_name: container, current_image: container ? oldImage : '', repository: 'swr.example/prod/orders',
+            items: container ? tags.filter(tag => tag.tag.includes(url.searchParams.get('keyword') || '')) : [],
+            has_more: false, next_offset: tags.length }
+        } else if (url.pathname.endsWith('/image') && route.request().method() === 'POST') {
+          writes.push(route.request().postDataJSON())
+          data = { id: 1, deployment_name: 'orders-api', operation_type: 'image', status: 'success', container_name: 'api',
+            previous_image: oldImage, target_image: targetImage, reason: '验证历史版本回退', previous_replicas: 3, target_replicas: null,
+            created_name: 'local-review', create_time: '2026-10-20 11:00:00', finished_at: '2026-10-20 11:00:05', message: '操作完成' }
+          operations = [data]
+        } else throw new Error('Unexpected API in isolated test: ' + url.pathname)
+        await route.fulfill({ json: { code: '0000', msg: 'success', data } })
+      })
+      const page = await context.newPage()
+      const errors = []
+      page.on('pageerror', error => errors.push(error.message))
+      await page.goto(baseURL + '/containers/workloads')
+      const switchButton = viewport.width > 900 ? page.locator('.workload-table').getByRole('button', { name: '切换版本' }) : page.locator('.workload-mobile-list').getByRole('button', { name: '切换版本' })
+      try { await switchButton.click({ timeout: 10000 }) } catch (error) {
+        console.error('Preview diagnostics:', page.url(), errors, (await page.locator('body').innerText()).slice(0, 1500))
+        throw error
+      }
+      const dialog = page.getByRole('dialog', { name: '切换生产镜像版本', exact: true })
+      const confirm = dialog.getByRole('button', { name: '确认切换版本' })
+      assert(await confirm.isDisabled())
+      await dialog.locator('.el-select').first().click()
+      await page.locator('.el-select-dropdown:visible').getByText('api', { exact: true }).click()
+      await dialog.locator('.el-select').nth(1).click()
+      await page.locator('.workload-version-options:visible .el-select-dropdown__item.is-disabled').getByText('pro12（当前版本）', { exact: true }).waitFor({ state: 'visible' })
+      if (viewport.width === 1440) {
+        const search = page.waitForResponse(response => response.url().includes('/image-versions') && response.url().includes('keyword=pro11'))
+        await dialog.locator('.el-select').nth(1).locator('input').fill('pro11')
+        await search
+      }
+      await page.locator('.workload-version-options:visible').getByText('pro11', { exact: true }).click()
+      assert(await confirm.isDisabled(), 'reason and confirmation must be required')
+      await dialog.locator('textarea').fill('验证历史版本回退')
+      await dialog.locator('.el-form-item').last().locator('input').fill('wrong-workload')
+      assert(await confirm.isDisabled())
+      await dialog.locator('.el-form-item').last().locator('input').fill('orders-api')
+      await page.waitForFunction(() => !document.querySelector('.workload-image-dialog .el-dialog__footer .el-button--danger').disabled)
+      const bounds = await dialog.boundingBox()
+      assert(bounds.x >= 0 && bounds.x + bounds.width <= viewport.width, 'dialog must fit viewport')
+      const screenshots = process.env.WORKLOAD_SCREENSHOT_DIR
+      if (screenshots) {
+        fs.mkdirSync(screenshots, { recursive: true })
+        await page.screenshot({ path: path.join(screenshots, `image-switch-${viewport.width}.png`), fullPage: true })
+      }
+      assert.equal(writes.length, 0, 'choosing a version must not trigger a write')
+      const submission = page.waitForResponse(response => response.url().endsWith('/image') && response.request().method() === 'POST')
+      await confirm.click()
+      await submission
+      assert.equal(writes.length, 1)
+      assert.equal(writes[0].container_name, 'api')
+      assert.equal(writes[0].target_tag, 'pro11')
+      assert.equal(writes[0].target_digest, digest)
+      assert.equal(writes[0].expected_image, oldImage)
+      await page.locator('.operation-table').getByRole('button', { name: '查看' }).click()
+      assert(await page.getByRole('dialog', { name: '版本切换记录', exact: true }).getByText(targetImage, { exact: true }).isVisible())
+      assert.deepEqual(errors, [])
+      await context.close()
+      console.log(`Isolated image-switch interaction passed at ${viewport.width}px`)
+    }
+    await verifyPolling()
+    console.log('Polling retry and page-destruction checks passed')
+  } finally { await browser.close() }
+}
+
+run().catch(error => { console.error(error); process.exitCode = 1 })

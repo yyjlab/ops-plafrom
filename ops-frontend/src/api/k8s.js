@@ -13,6 +13,16 @@ export const getWorkloads = () => request({ url: '/api/v1/containers/workloads',
 
 export const getWorkloadOperations = params => request({ url: '/api/v1/containers/workloads/operations', method: 'get', params })
 
+export const getWorkloadImageVersions = (deploymentName, params) => request({
+  url: `/api/v1/containers/workloads/${encodeURIComponent(deploymentName)}/image-versions`,
+  method: 'get', params, timeout: 60000
+})
+
+export const changeWorkloadImage = (deploymentName, data) => request({
+  url: `/api/v1/containers/workloads/${encodeURIComponent(deploymentName)}/image`,
+  method: 'post', data, timeout: 60000
+})
+
 export const restartWorkload = (deploymentName, data) => request({
   url: `/api/v1/containers/workloads/${encodeURIComponent(deploymentName)}/restart`,
   method: 'post',

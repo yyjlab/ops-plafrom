@@ -170,7 +170,7 @@ class K8sService:
         logger.info("Kubernetes pod log query completed environment=%s pod=%s", self.env, pod_name)
         return {"pod_name": pod_name, "namespace": "default", "container": container, "tail_lines": tail_lines, "content": content or ""}
 
-    def get_deployment_health(self, deployment_name: str, namespace: str = "default", expected_image: str = "") -> dict[str, Any]:
+    def get_deployment_health(self, deployment_name: str, namespace: str = "default", expected_image: str = "", container_name: str = "") -> dict[str, Any]:
         """Return a deployment-level health snapshot and its selected pods."""
         apps, v1 = self.apps_api(), self.core_api()
         try:
@@ -191,7 +191,9 @@ class K8sService:
         containers = deployment.spec.template.spec.containers or []
         if not containers:
             raise RuntimeError(f"Deployment {deployment_name} 没有容器配置")
-        main_container = containers[0]
+        main_container = next((item for item in containers if item.name == container_name), None) if container_name else containers[0]
+        if main_container is None:
+            raise RuntimeError(f"Deployment 缺少容器：{container_name}")
         selector = deployment_label_selector(deployment.spec.selector)
         try:
             pods = v1.list_namespaced_pod(
@@ -210,10 +212,15 @@ class K8sService:
             )
             raise RuntimeError("读取 Deployment Pod 状态失败，请检查 Kubernetes 集群连接和权限") from exc
         pod_items, restart_count, ready_count, abnormal_reasons = [], 0, 0, []
+        pod_image_mismatch = False
         abnormal_waiting = {"CrashLoopBackOff", "ImagePullBackOff", "ErrImagePull", "CreateContainerConfigError", "CreateContainerError", "RunContainerError"}
         for pod in pods:
+            pod_container = next((item for item in pod.spec.containers or [] if item.name == main_container.name), None)
+            if expected_image and (not pod_container or pod_container.image != expected_image):
+                pod_image_mismatch = True
             statuses = pod.status.container_statuses or []
-            container_status = next((status for status in statuses if status.name == main_container.name), statuses[0] if statuses else None)
+            fallback_status = statuses[0] if statuses and not container_name else None
+            container_status = next((status for status in statuses if status.name == main_container.name), fallback_status)
             is_ready = bool(container_status and container_status.ready)
             restarts = container_status.restart_count if container_status else 0
             reason = ""
@@ -236,7 +243,7 @@ class K8sService:
                 "ready": is_ready,
                 "running_time": self._format_duration(pod.status.start_time),
                 "restart_count": restarts,
-                "image": main_container.image,
+                "image": pod_container.image if pod_container else "",
                 "reason": reason,
                 "containers": [container.name for container in (pod.spec.containers or [])],
             })
@@ -262,7 +269,8 @@ class K8sService:
         )
         if abnormal_reasons:
             health_status, health_label, health_type, detail = "abnormal", "异常", "danger", "、".join(sorted(set(abnormal_reasons)))
-        elif expected_image and main_container.image != expected_image:
+        # Old-version pods are expected while a rollout is still progressing.
+        elif expected_image and (main_container.image != expected_image or (rollout_complete and pod_image_mismatch)):
             health_status, health_label, health_type, detail = "image_mismatch", "镜像不一致", "danger", "当前镜像与本次发布目标镜像不一致"
         elif rollout_complete:
             health_status, health_label, health_type, detail = "healthy", "健康", "success", "副本已全部就绪"
@@ -273,6 +281,7 @@ class K8sService:
             "deployment_found": True,
             "namespace": namespace,
             "container_name": main_container.name,
+            "containers": [{"name": item.name, "image": item.image} for item in containers],
             "current_image": main_container.image,
             "desired_replicas": desired,
             "updated_replicas": updated,
@@ -299,6 +308,7 @@ class K8sService:
             "deployment_found": False,
             "namespace": namespace,
             "container_name": "",
+            "containers": [],
             "current_image": "",
             "desired_replicas": 0,
             "updated_replicas": 0,
@@ -336,6 +346,57 @@ class K8sService:
             name = deployment.metadata.name
             workloads.append(self.get_deployment_health(name, namespace=namespace))
         return sorted(workloads, key=lambda item: item["deployment_name"])
+
+    def get_deployment_image_context(self, deployment_name: str, namespace: str) -> dict[str, Any]:
+        try:
+            deployment = self.apps_api().read_namespaced_deployment(name=deployment_name, namespace=namespace, _request_timeout=30)
+        except ApiException as exc:
+            if exc.status == 404:
+                raise ValueError("工作负载不存在，请刷新列表") from exc
+            raise RuntimeError(f"读取工作负载容器失败：{exc.reason}") from exc
+        except Exception as exc:
+            logger.warning("Deployment image context failed: environment=%s deployment=%s error_type=%s", self.env, deployment_name, type(exc).__name__)
+            raise RuntimeError("读取工作负载容器失败，请检查 Kubernetes 连接") from exc
+        return {
+            "resource_version": deployment.metadata.resource_version,
+            "deployment_uid": deployment.metadata.uid,
+            "generation": deployment.metadata.generation,
+            "paused": bool(deployment.spec.paused),
+            "strategy_type": getattr(getattr(deployment.spec, "strategy", None), "type", None) or "RollingUpdate",
+            "containers": [{"name": item.name, "image": item.image} for item in deployment.spec.template.spec.containers or []],
+        }
+
+    def change_deployment_image(self, deployment_name: str, namespace: str, container_name: str,
+                                previous_image: str, target_image: str, resource_version: str, deployment_uid: str):
+        context = self.get_deployment_image_context(deployment_name, namespace)
+        if context["paused"]:
+            raise ValueError("工作负载已暂停更新，请先在 Kubernetes 确认状态")
+        if context["strategy_type"] != "RollingUpdate":
+            raise ValueError("工作负载不是滚动更新策略，已停止镜像切换，请先核对 Kubernetes 更新策略")
+        if context["resource_version"] != resource_version or context["deployment_uid"] != deployment_uid:
+            raise ValueError("工作负载已发生变化，请刷新并重新确认")
+        index = next((index for index, item in enumerate(context["containers"]) if item["name"] == container_name), None)
+        if index is None or context["containers"][index]["image"] != previous_image:
+            raise ValueError("所选容器或当前镜像已发生变化，请重新确认")
+        path = f"/spec/template/spec/containers/{index}"
+        body = [
+            {"op": "test", "path": "/metadata/resourceVersion", "value": resource_version},
+            {"op": "test", "path": "/metadata/uid", "value": deployment_uid},
+            {"op": "test", "path": f"{path}/name", "value": container_name},
+            {"op": "test", "path": f"{path}/image", "value": previous_image},
+            {"op": "replace", "path": f"{path}/image", "value": target_image},
+        ]
+        try:
+            return self.apps_api().patch_namespaced_deployment(
+                name=deployment_name, namespace=namespace, body=body, _request_timeout=30,
+            )
+        except ApiException as exc:
+            if exc.status in (404, 409, 422):
+                raise RuntimeError("工作负载已发生变化，版本切换未确认，请刷新核对后重新操作") from exc
+            raise RuntimeError(f"切换容器镜像失败：{exc.reason}") from exc
+        except Exception as exc:
+            logger.warning("Deployment image write unconfirmed: environment=%s deployment=%s error_type=%s", self.env, deployment_name, type(exc).__name__)
+            raise RuntimeError("未能确认 Kubernetes 是否接受镜像更新，请核对实际状态后再操作") from exc
 
     def restart_deployment(self, deployment_name: str, namespace: str):
         """Restart exactly one Deployment by changing its pod-template annotation."""
@@ -382,11 +443,16 @@ class K8sService:
         expected_generation: int,
         expected_replicas: int,
         timeout_seconds: int,
+        container_name: str = "",
+        expected_image: str = "",
     ) -> dict[str, Any]:
         deadline = time.monotonic() + timeout_seconds
         last_health: dict[str, Any] | None = None
         while time.monotonic() < deadline:
-            health = self.get_deployment_health(deployment_name, namespace=namespace)
+            if expected_image:
+                health = self.get_deployment_health(deployment_name, namespace=namespace, expected_image=expected_image, container_name=container_name)
+            else:
+                health = self.get_deployment_health(deployment_name, namespace=namespace)
             last_health = health
             if not health["deployment_found"]:
                 raise RuntimeError(f"等待期间未找到 Deployment：{deployment_name}")
@@ -404,7 +470,7 @@ class K8sService:
             detail = last_health["health_detail"]
         else:
             detail = "未获取到 Deployment 状态"
-        raise RuntimeError(f"Deployment {deployment_name} 在 {timeout_seconds} 秒内未完成操作（{detail}）")
+        raise RuntimeError(f"Deployment {deployment_name} 在 {timeout_seconds} 秒内未确认操作完成（{detail}）；Kubernetes 可能仍在更新，请核对实际状态")
 
     @staticmethod
     def _simplify_image(image: str) -> str:
