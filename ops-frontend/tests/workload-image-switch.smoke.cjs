@@ -105,11 +105,11 @@ async function run() {
         await search
       }
       await page.locator('.workload-version-options:visible').getByText('pro11', { exact: true }).click()
-      assert(await confirm.isDisabled(), 'reason and confirmation must be required')
+      assert(await confirm.isDisabled(), 'reason must be required')
+      assert.equal(await dialog.getByText(/请输入工作负载名称/).count(), 0, 'image switch must not require typing the workload name')
+      await dialog.locator('textarea').fill('   ')
+      assert(await confirm.isDisabled(), 'a blank reason must not enable submission')
       await dialog.locator('textarea').fill('验证历史版本回退')
-      await dialog.locator('.el-form-item').last().locator('input').fill('wrong-workload')
-      assert(await confirm.isDisabled())
-      await dialog.locator('.el-form-item').last().locator('input').fill('orders-api')
       await page.waitForFunction(() => !document.querySelector('.workload-image-dialog .el-dialog__footer .el-button--danger').disabled)
       const bounds = await dialog.boundingBox()
       assert(bounds.x >= 0 && bounds.x + bounds.width <= viewport.width, 'dialog must fit viewport')
@@ -123,6 +123,7 @@ async function run() {
       await confirm.click()
       await submission
       assert.equal(writes.length, 1)
+      assert.equal(writes[0].confirmation_name, workload.deployment_name)
       assert.equal(writes[0].container_name, 'api')
       assert.equal(writes[0].target_tag, 'pro11')
       assert.equal(writes[0].target_digest, digest)

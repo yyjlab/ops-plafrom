@@ -108,7 +108,6 @@
           <p v-if="versionsError" class="version-error" role="alert">{{ versionsError }}</p>
         </el-form-item>
         <el-form-item label="切换原因" required><el-input v-model.trim="imageForm.reason" :disabled="submitting" type="textarea" :rows="2" maxlength="500" show-word-limit /></el-form-item>
-        <el-form-item :label="`请输入工作负载名称 ${selectedWorkload.deployment_name} 以确认`" required><el-input v-model.trim="imageForm.confirmation_name" :disabled="submitting" autocomplete="off" /></el-form-item>
       </el-form>
       <span slot="footer"><el-button :disabled="submitting" @click="imageVisible = false">取消</el-button><el-button type="danger" :loading="submitting" :disabled="!canSubmitImage" @click="submitImage">确认切换版本</el-button></span>
     </el-dialog>
@@ -144,7 +143,7 @@ export default {
       imageVisible: false,
       imageContainer: '',
       imageContext: {},
-      imageForm: { target_tag: '', reason: '', confirmation_name: '' },
+      imageForm: { target_tag: '', reason: '' },
       versions: [],
       versionsLoading: false,
       versionsError: '',
@@ -169,7 +168,7 @@ export default {
     canSubmitImage() {
       return !this.versionsLoading && !this.versionsError && !this.imageContext.paused && !!this.imageContext.resource_version &&
         !!this.selectedVersion && this.selectedVersion.selectable && !this.selectedVersion.is_current &&
-        !!this.imageForm.reason && this.imageForm.confirmation_name === this.selectedWorkload.deployment_name &&
+        !!this.imageForm.reason &&
         !this.hasActiveOperation(this.selectedWorkload.deployment_name)
     }
   },
@@ -218,7 +217,7 @@ export default {
       this.selectedWorkload = row
       this.imageContext = { containers: row.containers || [] }
       this.imageContainer = ''
-      this.imageForm = { target_tag: '', reason: '', confirmation_name: '' }
+      this.imageForm = { target_tag: '', reason: '' }
       this.versions = []
       this.versionsError = ''
       this.versionKeyword = ''
@@ -236,14 +235,14 @@ export default {
       const requestId = ++this.imageRequestId
       this.versionsLoading = true
       this.versionsError = ''
-      if (!append) { this.versions = []; this.imageForm.target_tag = ''; this.imageForm.confirmation_name = ''; this.versionsHasMore = false }
+      if (!append) { this.versions = []; this.imageForm.target_tag = ''; this.versionsHasMore = false }
       try {
         if (!/^[a-zA-Z0-9_.-]*$/.test(this.versionKeyword)) { this.versionsError = 'Tag 搜索仅支持字母、数字、下划线、点和连字符'; return }
         const res = await getWorkloadImageVersions(this.selectedWorkload.deployment_name, { container_name: this.imageContainer, offset: append ? this.versionsOffset : 0, keyword: this.versionKeyword })
         if (this.pageDisposed || !this.imageVisible || requestId !== this.imageRequestId) return
         const data = res.data
         const changed = this.imageContext.resource_version && (this.imageContext.resource_version !== data.resource_version || this.imageContext.deployment_uid !== data.deployment_uid)
-        if (changed) { this.imageForm.target_tag = ''; this.imageForm.confirmation_name = '' }
+        if (changed) this.imageForm.target_tag = ''
         this.imageContext = data
         this.imageContainer = data.container_name
         const items = append ? [...this.versions, ...data.items] : data.items
@@ -263,7 +262,7 @@ export default {
       this.submitting = true
       try {
         const res = await changeWorkloadImage(this.selectedWorkload.deployment_name, {
-          confirmation_name: this.imageForm.confirmation_name, reason: this.imageForm.reason,
+          confirmation_name: this.selectedWorkload.deployment_name, reason: this.imageForm.reason,
           container_name: this.imageContainer, expected_image: this.imageContext.current_image,
           resource_version: this.imageContext.resource_version, deployment_uid: this.imageContext.deployment_uid,
           target_tag: this.selectedVersion.tag, target_digest: this.selectedVersion.digest
@@ -274,7 +273,7 @@ export default {
         this.imageVisible = false
         this.loadAll()
       } catch (_) {
-        if (!this.pageDisposed) this.imageForm.confirmation_name = ''
+        if (!this.pageDisposed) this.imageForm.target_tag = ''
       } finally { this.submitting = false }
     },
     imageTag(image) { const name = (image || '').split('@')[0].split('/').pop(); return name.includes(':') ? name.split(':').pop() : (image || '-') },

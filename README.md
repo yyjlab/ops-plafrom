@@ -293,7 +293,7 @@ docker compose logs --tail=200 backend frontend
 - 发布记录在运行中每 30 秒同步并刷新 Jenkins 状态；详情页可查看 Jenkins 控制台和批次执行日志。
 - 生产后端发布完成前会等待 Deployment 版本、镜像和 Pod 就绪状态满足条件；超时由 `K8S_PROD_ROLLOUT_TIMEOUT_SECONDS` 控制。
 - “生产工作负载管理 / 切换版本”复用 `HUAWEI_SWR_*` 配置，必须显式配置 `K8S_KUBECONFIG_PROD`，不会回退使用默认集群。只读取所选容器在已配置 registry/namespace 下的仓库；SWR 账号需有版本列表和版本详情读取权限。下拉框按更新时间倒序展示，每页 50 条，可搜索和加载更多。
-- 切换版本可选择旧 Tag 进行人工回滚；输入名称、填写原因后只修改所选容器镜像，目标同时固定 Tag 和 digest。默认观察 180 秒，配置为 `K8S_WORKLOAD_OPERATION_TIMEOUT_SECONDS`；超时不代表 Kubernetes 更新已停止，平台不自动恢复旧镜像。
+- 切换版本可选择旧 Tag 进行人工回滚；核对工作负载与目标版本、填写原因并点击确认后只修改所选容器镜像，目标同时固定 Tag 和 digest。默认观察 180 秒，配置为 `K8S_WORKLOAD_OPERATION_TIMEOUT_SECONDS`；超时不代表 Kubernetes 更新已停止，平台不自动恢复旧镜像。
 
 ## 安全检查清单
 
