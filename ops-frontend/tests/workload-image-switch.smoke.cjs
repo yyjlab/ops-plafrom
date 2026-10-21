@@ -24,8 +24,8 @@ async function verifyPolling() {
   const source = fs.readFileSync(path.join(__dirname, '../src/views/containers/WorkloadManagement.vue'), 'utf8')
   const code = source.split('<script>')[1].split('</script>')[0].replace(/^import .+$/gm, '').replace('export default', 'return')
   const make = (readOperations, timer, readVersions = () => {}) => {
-    const component = new Function('getWorkloadOperations', 'getWorkloads', 'setTimeout', 'clearTimeout', 'getWorkloadImageVersions', code)(
-      readOperations, () => Promise.resolve({ data: { items: [] } }), timer, () => {}, readVersions)
+    const component = new Function('getWorkloadOperations', 'getWorkloads', 'setTimeout', 'clearTimeout', 'getWorkloadImageVersions', 'Pagination', code)(
+      readOperations, () => Promise.resolve({ data: { items: [] } }), timer, () => {}, readVersions, {})
     const page = component.data()
     Object.entries(component.methods).forEach(([key, method]) => { page[key] = method.bind(page) })
     return { page, component }
@@ -60,13 +60,15 @@ async function run() {
       const auth = fs.readFileSync(path.join(__dirname, '../src/utils/auth.js'), 'utf8').match(/^const TokenKey = '([^']+)'/m)[1]
       await context.addCookies([{ name: auth, value: 'synthetic-local-session', url: baseURL }])
       let operations = [], writes = []
+      let workloadReads = 0
+      let records = [workload, ...Array.from({ length: 44 }, (_, index) => ({ ...workload, deployment_name: `service-${String(index + 1).padStart(2, '0')}` }))]
       await context.route('**/*', async route => {
         const url = new URL(route.request().url())
         if (url.origin !== baseURL) return route.abort()
         if (!url.pathname.includes('/api/')) return route.continue()
         let data
         if (url.pathname.endsWith('/auth/profile')) data = { id: 1, username: 'local-review', display_name: '本地验证', roles: ['system_admin'] }
-        else if (url.pathname.endsWith('/workloads')) data = { items: [workload], max_replicas: 20 }
+        else if (url.pathname.endsWith('/workloads')) { workloadReads++; data = { items: records, max_replicas: 20 } }
         else if (url.pathname.endsWith('/workloads/operations')) data = { items: operations }
         else if (url.pathname.endsWith('/image-versions')) {
           const container = url.searchParams.get('container_name') || ''
@@ -87,6 +89,65 @@ async function run() {
       const errors = []
       page.on('pageerror', error => errors.push(error.message))
       await page.goto(baseURL + '/containers/workloads')
+      const names = viewport.width > 900 ? '.workload-table > .el-table__body-wrapper tbody tr td:first-child .cell' : '.workload-mobile-item .workload-mobile-title strong'
+      const expectPage = (count, first) => page.waitForFunction(({ names, count, first }) => {
+        const items = document.querySelectorAll(names)
+        return items.length === count && (!count || items[0].textContent.trim() === first)
+      }, { names, count, first })
+      const pagination = page.locator('.workload-pagination')
+      await expectPage(20, 'orders-api')
+      const readsBeforePaging = workloadReads
+      await pagination.locator('.btn-next').click()
+      await expectPage(20, 'service-20')
+      await pagination.locator('.btn-next').click()
+      await expectPage(5, 'service-40')
+      assert.equal(workloadReads, readsBeforePaging, 'paging must not refetch or write workloads')
+      const searchInput = page.locator('.page-toolbar input')
+      await searchInput.fill('SERVICE-44')
+      await expectPage(1, 'service-44')
+      assert.equal(await pagination.locator('.number.active').innerText(), '1')
+      await searchInput.fill('')
+      await expectPage(20, 'orders-api')
+      await pagination.locator('.btn-next').click()
+      await expectPage(20, 'service-20')
+      await pagination.locator('.btn-next').click()
+      await expectPage(5, 'service-40')
+      const refresh = async () => {
+        const response = page.waitForResponse(res => new URL(res.url()).pathname.endsWith('/workloads'))
+        await page.locator('.page-heading').getByRole('button', { name: '刷新' }).click()
+        await response
+      }
+      await refresh()
+      await expectPage(5, 'service-40')
+      records = records.slice(0, 21)
+      await refresh()
+      await expectPage(1, 'service-20')
+      assert.equal(await pagination.locator('.number.active').innerText(), '2')
+      await searchInput.fill('no-such-workload')
+      await expectPage(0)
+      assert(await pagination.isHidden())
+      await searchInput.fill('')
+      await expectPage(20, 'orders-api')
+      records = [workload, ...Array.from({ length: 144 }, (_, index) => ({ ...workload, deployment_name: `service-${index + 1}` }))]
+      await refresh()
+      await expectPage(20, 'orders-api')
+      await page.waitForFunction(() => document.querySelector('.workload-pagination .el-pagination__total').textContent.includes('145'))
+      const boundsOfPager = await pagination.boundingBox()
+      assert(boundsOfPager.x >= 0 && boundsOfPager.x + boundsOfPager.width <= viewport.width, 'pagination must fit the viewport')
+      assert(await pagination.evaluate(element => element.scrollWidth <= element.clientWidth), 'pagination controls must not overflow')
+      assert(await pagination.evaluate(element => {
+        const tops = [...element.querySelectorAll('.btn-prev, .el-pager, .btn-next')].map(item => item.getBoundingClientRect().top)
+        return Math.max(...tops) - Math.min(...tops) < 1
+      }), 'page navigation must stay on one row')
+      if (process.env.WORKLOAD_SCREENSHOT_DIR) {
+        fs.mkdirSync(process.env.WORKLOAD_SCREENSHOT_DIR, { recursive: true })
+        await pagination.screenshot({ path: path.join(process.env.WORKLOAD_SCREENSHOT_DIR, `workload-pagination-${viewport.width}.png`) })
+      }
+      records = [workload]
+      await refresh()
+      await expectPage(1, 'orders-api')
+      assert.equal(writes.length, 0, 'paging, searching and refreshing must be read-only')
+      console.log(`Workload pagination, search and refresh checks passed at ${viewport.width}px`)
       const switchButton = viewport.width > 900 ? page.locator('.workload-table').getByRole('button', { name: '切换版本' }) : page.locator('.workload-mobile-list').getByRole('button', { name: '切换版本' })
       try { await switchButton.click({ timeout: 10000 }) } catch (error) {
         console.error('Preview diagnostics:', page.url(), errors, (await page.locator('body').innerText()).slice(0, 1500))

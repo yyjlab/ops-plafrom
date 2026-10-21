@@ -22,7 +22,7 @@
       <el-button type="primary" icon="el-icon-search" :loading="loading" @click="loadWorkloads">查询</el-button>
     </div>
 
-    <el-table v-loading="loading" :data="filteredWorkloads" row-key="deployment_name" class="data-table workload-table" empty-text="暂无无状态工作负载数据">
+    <el-table v-loading="loading" :data="pagedWorkloads" row-key="deployment_name" class="data-table workload-table" empty-text="暂无无状态工作负载数据">
       <el-table-column prop="deployment_name" label="工作负载名称" min-width="210" show-overflow-tooltip />
       <el-table-column label="状态" width="130" align="center">
         <template slot-scope="{ row }">
@@ -48,7 +48,7 @@
 
     <div v-loading="loading" class="workload-mobile-list">
       <p v-if="!loading && !filteredWorkloads.length">暂无无状态工作负载数据</p>
-      <div v-for="row in filteredWorkloads" :key="row.deployment_name" class="workload-mobile-item">
+      <div v-for="row in pagedWorkloads" :key="row.deployment_name" class="workload-mobile-item">
         <div class="workload-mobile-title"><strong>{{ row.deployment_name }}</strong><span class="workload-status" :class="`is-${row.health_status}`"><i />{{ workloadStatusLabel(row.health_status) }}</span></div>
         <p class="workload-mobile-image">{{ row.current_image || '-' }}</p>
         <div class="workload-mobile-stats"><span>副本 {{ row.ready_replicas }} / {{ row.desired_replicas }}</span><span>可用 {{ row.available_replicas }}</span></div>
@@ -60,6 +60,8 @@
         </div>
       </div>
     </div>
+
+    <pagination v-show="filteredWorkloads.length" class="workload-pagination" :total="filteredWorkloads.length" :page.sync="workloadPage" :limit="workloadPageSize" layout="total, prev, pager, next" :pager-count="5" :auto-scroll="false" />
 
     <section class="operation-section">
       <div class="section-heading"><div><h3>最近操作</h3><span>操作提交后自动刷新状态；后端重启导致未确认的操作会标记为已中断。</span></div></div>
@@ -121,9 +123,11 @@
 
 <script>
 import { changeWorkloadImage, getWorkloadImageVersions, getWorkloadOperations, getWorkloads, restartWorkload, scaleWorkload } from '@/api/k8s'
+import Pagination from '@/components/Pagination'
 
 export default {
   name: 'WorkloadManagement',
+  components: { Pagination },
   data() {
     return {
       loading: false,
@@ -131,6 +135,8 @@ export default {
       submitting: false,
       keyword: '',
       workloads: [],
+      workloadPage: 1,
+      workloadPageSize: 20,
       operations: [],
       maxReplicas: 20,
       refreshTimer: null,
@@ -164,12 +170,22 @@ export default {
       if (!keyword) return this.workloads
       return this.workloads.filter(row => `${row.deployment_name} ${row.current_image}`.toLowerCase().includes(keyword))
     },
+    pagedWorkloads() {
+      const start = (this.workloadPage - 1) * this.workloadPageSize
+      return this.filteredWorkloads.slice(start, start + this.workloadPageSize)
+    },
     selectedVersion() { return this.versions.find(item => item.tag === this.imageForm.target_tag) },
     canSubmitImage() {
       return !this.versionsLoading && !this.versionsError && !this.imageContext.paused && !!this.imageContext.resource_version &&
         !!this.selectedVersion && this.selectedVersion.selectable && !this.selectedVersion.is_current &&
         !!this.imageForm.reason &&
         !this.hasActiveOperation(this.selectedWorkload.deployment_name)
+    }
+  },
+  watch: {
+    keyword() { this.workloadPage = 1 },
+    'filteredWorkloads.length'(total) {
+      this.workloadPage = Math.min(this.workloadPage, Math.max(1, Math.ceil(total / this.workloadPageSize)))
     }
   },
   created() { this.loadAll() },
@@ -309,6 +325,7 @@ export default {
 .replica-limit { cursor: help; }
 .workload-page .page-toolbar ::v-deep .el-input { width: 320px; }
 .workload-table { width: 100%; }
+.workload-pagination { margin-top: 16px; padding: 12px 0; background: transparent; }
 .workload-status { display: inline-flex; align-items: center; gap: 7px; color: #52657f; font-size: 13px; white-space: nowrap; }
 .workload-status i { width: 8px; height: 8px; border: 1px solid currentColor; border-radius: 50%; }
 .workload-status.is-healthy { color: #47a447; }
@@ -344,6 +361,11 @@ export default {
   .workload-mobile-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .workload-mobile-actions .el-button { margin-left: 0; min-width: 0; min-height: 40px; }
   .workload-mobile-actions .el-button:last-child { grid-column: 1 / -1; }
+  .workload-pagination ::v-deep .el-pagination { padding: 2px 0; white-space: normal; }
+  .workload-pagination ::v-deep .el-pagination__total { display: block; margin-bottom: 8px; }
+  .workload-pagination ::v-deep .el-pagination.is-background .btn-prev,
+  .workload-pagination ::v-deep .el-pagination.is-background .btn-next,
+  .workload-pagination ::v-deep .el-pagination.is-background .el-pager li { min-width: 28px; margin: 0; }
   .operation-table { font-size: 12px; }
   .operation-table ::v-deep th, .operation-table ::v-deep td { padding: 8px 0; }
 }
