@@ -31,6 +31,22 @@ from app.services.slow_query_service import (
 )
 
 
+GH_OST_LOCK_CASES = (
+    ("lock /* gh-ost */ tables `market`.`device` write", True),
+    ("LOCK /* GH-OST */ TABLES `market`.`device` WRITE", True),
+    ("LOCK  /* gh-ost */  TABLES `market`.`device` WRITE", True),
+    ("LOCK /*gh-ost*/ TABLES `market`.`device` WRITE", True),
+    ("LOCK/*gh-ost*/TABLES `market`.`device` WRITE", True),
+    ("\t LoCk\n/*\tGh-OsT\r\n*/\tTaBlEs `market`.`device` WRITE", True),
+    ("LOCK TABLES `market`.`device` WRITE", False),
+    ("ALTER /* gh-ost */ TABLE `market`.`device` ADD COLUMN flag INT", False),
+    ("LOCK /* gh-ost-other */ TABLES `market`.`device` WRITE", False),
+    ("LOCK /* gh-ost */ TABLESPACE example", False),
+    ("SELECT 'LOCK /* gh-ost */ TABLES example'", False),
+    ("", False),
+)
+
+
 class SlowQuerySchemaSpec(unittest.TestCase):
     def test_governance_status_accepts_only_supported_values(self):
         self.assertEqual(SlowQueryGovernanceUpdate(status="resolved").status, "resolved")
@@ -46,10 +62,11 @@ class SlowQuerySchedulerSpec(unittest.TestCase):
             scheduler.running = False
             slow_query_scheduler.start_scheduler()
 
-        trigger = scheduler.add_job.call_args.args[1]
-        self.assertIn("hour='4'", str(trigger))
-        self.assertIn("minute='0'", str(trigger))
-        self.assertEqual(str(trigger.timezone), "Asia/Shanghai")
+        sync_triggers = [call.args[1] for call in scheduler.add_job.call_args_list if call.kwargs.get("id") == "huawei_lts_slow_query_sync"]
+        self.assertEqual(len(sync_triggers), 1)
+        self.assertIn("hour='4'", str(sync_triggers[0]))
+        self.assertIn("minute='0'", str(sync_triggers[0]))
+        self.assertEqual(str(sync_triggers[0].timezone), "Asia/Shanghai")
 
 
 class SlowQueryNormalizationSpec(unittest.TestCase):
@@ -137,6 +154,17 @@ class SlowQueryLogParsingSpec(unittest.TestCase):
     def test_unparseable_or_missing_sql_is_skipped(self):
         self.assertIsNone(parse_lts_log({"line_num": "1", "content": "not-json"}))
         self.assertIsNone(parse_lts_log({"line_num": "1", "content": "{}"}))
+
+    def test_only_gh_ost_lock_tables_is_skipped(self):
+        log = self._log()
+        payload = json.loads(log["content"])
+        for sql, should_skip in GH_OST_LOCK_CASES:
+            if not sql:
+                continue
+            with self.subTest(sql=sql):
+                payload["content"]["command_text"] = sql
+                log["content"] = json.dumps(payload)
+                self.assertEqual(parse_lts_log(log) is None, should_skip)
 
     def test_same_lts_event_has_stable_source_key(self):
         self.assertEqual(parse_lts_log(self._log())["source_key"], parse_lts_log(self._log())["source_key"])
@@ -358,6 +386,221 @@ class SlowQuerySyncTransactionSpec(unittest.TestCase):
             self.assertEqual(run.inserted_count, 1)
             self.assertEqual(db.query(SlowQueryFingerprint).count(), 1)
             self.assertEqual(db.query(SlowQueryEvent).count(), 1)
+
+    def test_gh_ost_lock_is_counted_as_skipped_during_sync(self):
+        now = datetime(2026, 9, 14, 11, 20)
+        run_id = self._create_run(now)
+        business_log = self._logs(1)[0]
+        lock_log = self._logs(1)[0]
+        lock_log["line_num"] = "1787709890859000001"
+        payload = json.loads(lock_log["content"])
+        payload["content"]["command_text"] = "lock /* gh-ost */ tables `market`.`device` write"
+        lock_log["content"] = json.dumps(payload)
+        service = SlowQuerySyncService(gateway=SimpleNamespace(iter_log_pages=lambda *_: [[business_log, lock_log]]))
+
+        with patch("app.services.slow_query_service.SessionLocal", self.Session), patch(
+            "app.services.slow_query_service.beijing_now", return_value=now
+        ):
+            service._execute(run_id)
+
+        with self.Session() as db:
+            run = db.query(SlowQuerySyncRun).filter(SlowQuerySyncRun.id == run_id).one()
+            self.assertEqual((run.fetched_count, run.inserted_count, run.skipped_count), (2, 1, 1))
+            self.assertEqual(db.query(SlowQueryEvent).count(), 1)
+
+    def test_historical_lock_samples_do_not_hide_events_or_governance(self):
+        now = datetime(2026, 8, 26, 11, 0)
+        examples = (
+            ("LOCK TABLES `market`.`device` WRITE", "lock /* gh-ost */ tables `market`.`device` write"),
+            ("LOCK TABLES `market`.`other` WRITE", "LOCK TABLES `market`.`other` WRITE"),
+            ("SELECT * FROM `market`.`device` WHERE id = ?", "SELECT * FROM `market`.`device` WHERE id = 1"),
+        )
+        with self.Session() as db:
+            for index, (normalized, raw) in enumerate(examples, 1):
+                fingerprint = SlowQueryFingerprint(
+                    fingerprint=f"{index:064x}", instance_id="rds-1", database_name="market",
+                    normalized_sql=normalized, sample_raw_sql=raw,
+                    governance_status="resolved" if index == 1 else "pending",
+                    owner="dba" if index == 1 else "",
+                    project_group="维护组" if index == 1 else "",
+                    first_seen_at=now, last_seen_at=now,
+                )
+                db.add(fingerprint)
+                db.flush()
+                if index == 1:
+                    db.add(SlowQueryGovernanceHistory(
+                        fingerprint_id=fingerprint.id, status="resolved", owner="dba",
+                        project_group="维护组", changed_at=now - timedelta(days=8),
+                        observation_window_end=now - timedelta(days=1), effect_status="improved",
+                    ))
+                    # Legacy events have no source classification. A gh-ost
+                    # sample must not hide a normal lock sharing this template.
+                    db.add(SlowQueryEvent(
+                        fingerprint_id=fingerprint.id, source_key="historical-ordinary-lock",
+                        occurred_at=now, query_time=6,
+                    ))
+                db.add(SlowQueryEvent(
+                    fingerprint_id=fingerprint.id, source_key=f"existing-{index}",
+                    occurred_at=now, query_time=6,
+                ))
+            db.commit()
+        report = SlowQueryReportService()
+        with patch("app.services.slow_query_service.SessionLocal", self.Session), patch(
+            "app.services.slow_query_service.beijing_now", return_value=now
+        ):
+            listing = report.list_fingerprints(7, 1, 20)
+            overview = report.overview(7)
+            trend = report.trend(7)
+            governance = report.governance_summary()
+            weekly = report.weekly_project_group_distribution()
+            filters = report.filters()
+            with self.Session() as db:
+                watermark = db.query(func.max(SlowQueryEvent.id)).scalar()
+                selection = SlowQueryExportService._selection(
+                    db, {"days": 7, "rank_by": "total_time", "sort_order": "desc"}, watermark
+                )
+            self.assertEqual(report.detail(1, 7)["event_count"], 2)
+            report.update_governance(1, "processing", "dba", "Ordinary locks remain visible", 1, project_group="维护组")
+
+        self.assertEqual(listing["total"], 3)
+        self.assertEqual({item["normalized_sql"] for item in listing["items"]}, {item[0] for item in examples})
+        self.assertEqual(overview["event_count"], 4)
+        self.assertEqual(sum(item["event_count"] for item in trend), 4)
+        self.assertEqual(governance["summary"]["pending"], 2)
+        self.assertEqual(governance["summary"]["resolved"], 1)
+        self.assertEqual(governance["effects_total"], 1)
+        self.assertEqual(weekly["summary"]["pending"], 2)
+        self.assertEqual(weekly["summary"]["resolved"], 1)
+        self.assertIn("dba", filters["owners"])
+        self.assertIn("维护组", filters["project_groups"])
+        self.assertEqual({item["id"] for item in selection}, {1, 2, 3})
+        with self.Session() as db:
+            self.assertEqual(db.query(SlowQueryEvent).count(), 4)
+            self.assertEqual(db.query(SlowQueryFingerprint).filter(SlowQueryFingerprint.id == 1).one().governance_status, "processing")
+
+    def test_historical_visibility_does_not_depend_on_sample_format(self):
+        now = datetime(2026, 8, 26, 11, 0)
+        expected_visible_ids = set()
+        with self.Session() as db:
+            for index, (sql, excluded) in enumerate(GH_OST_LOCK_CASES, 1):
+                log = SlowQueryLogParsingSpec()._log(database="market")
+                payload = json.loads(log["content"])
+                payload["content"]["command_text"] = sql
+                log["content"] = json.dumps(payload)
+                if sql:
+                    self.assertEqual(parse_lts_log(log) is None, excluded)
+                fingerprint = SlowQueryFingerprint(
+                    fingerprint=f"{index:064x}", instance_id="rds-1", database_name="market",
+                    normalized_sql=normalize_sql(sql) or "LOCK TABLES unknown WRITE",
+                    sample_raw_sql=sql, first_seen_at=now, last_seen_at=now,
+                )
+                db.add(fingerprint)
+                db.flush()
+                expected_visible_ids.add(fingerprint.id)
+                db.add(SlowQueryEvent(
+                    fingerprint_id=fingerprint.id, source_key=f"format-variant-{index}",
+                    occurred_at=now, query_time=6,
+                ))
+            db.commit()
+        with patch("app.services.slow_query_service.SessionLocal", self.Session), patch(
+            "app.services.slow_query_service.beijing_now", return_value=now
+        ):
+            report = SlowQueryReportService()
+            listing = report.list_fingerprints(7, 1, 100)
+            self.assertEqual({item["id"] for item in listing["items"]}, expected_visible_ids)
+            self.assertEqual(report.overview(7)["event_count"], len(expected_visible_ids))
+            with self.Session() as db:
+                selection = SlowQueryExportService._selection(
+                    db, {"days": 7, "rank_by": "total_time", "sort_order": "desc"}, len(GH_OST_LOCK_CASES)
+                )
+                self.assertEqual({item["id"] for item in selection}, expected_visible_ids)
+                self.assertEqual(db.query(SlowQueryEvent).count(), len(GH_OST_LOCK_CASES))
+
+    def test_mixed_lock_fingerprint_stays_visible_when_sample_changes_or_expires(self):
+        now = datetime(2026, 8, 26, 11, 0)
+        ordinary = "LOCK TABLES `market`.`device` WRITE"
+        ghost = "LOCK /* gh-ost */ TABLES `market`.`device` WRITE"
+        self.assertEqual(normalize_sql(ordinary), normalize_sql(ghost))
+        with self.Session() as db:
+            fingerprint = SlowQueryFingerprint(
+                fingerprint="a" * 64, normalized_sql=normalize_sql(ordinary), sample_raw_sql=ghost,
+                sample_occurred_at=now, first_seen_at=now, last_seen_at=now,
+            )
+            db.add(fingerprint)
+            db.flush()
+            fingerprint_id = fingerprint.id
+            db.add_all([
+                SlowQueryEvent(fingerprint_id=fingerprint_id, source_key="legacy-ordinary", occurred_at=now, query_time=6),
+                SlowQueryEvent(fingerprint_id=fingerprint_id, source_key="legacy-gh-ost", occurred_at=now, query_time=7),
+            ])
+            db.commit()
+        with patch("app.services.slow_query_service.SessionLocal", self.Session), patch(
+            "app.services.slow_query_service.beijing_now", return_value=now
+        ):
+            report = SlowQueryReportService()
+            for sample in (ghost, "LOCK/*gh-ost*/TABLES `market`.`device` WRITE", ordinary, ""):
+                with self.subTest(sample=sample):
+                    with self.Session() as db:
+                        item = db.query(SlowQueryFingerprint).filter(SlowQueryFingerprint.id == fingerprint_id).one()
+                        item.sample_raw_sql = sample
+                        item.sample_occurred_at = now if sample else None
+                        db.commit()
+                    overview = report.overview(7)
+                    self.assertEqual(overview["event_count"], 2)
+                    self.assertEqual(overview["total_query_time"], 13)
+                    self.assertEqual(report.detail(fingerprint_id, 7)["event_count"], 2)
+                    self.assertEqual(report.list_fingerprints(7, 1, 20)["items"][0]["id"], fingerprint_id)
+
+    def test_ordinary_lock_sync_keeps_legacy_fingerprint_and_is_idempotent(self):
+        now = datetime(2026, 8, 26, 11, 0)
+        ordinary = "LOCK TABLES `market`.`device` WRITE"
+        ghost = "LOCK /* gh-ost */ TABLES `market`.`device` WRITE"
+
+        def lock_log(sql, start_time, line):
+            log = SlowQueryLogParsingSpec()._log(database="market")
+            log["line_num"] = line
+            payload = json.loads(log["content"])
+            payload["content"]["command_text"] = sql
+            payload["content"]["start_time"] = start_time
+            log["content"] = json.dumps(payload)
+            return log
+
+        old = parse_lts_log(lock_log(ordinary, "2026-08-26T02:05:00", "1"))
+        with self.Session() as db:
+            fingerprint = SlowQueryFingerprint(
+                fingerprint=old["fingerprint"], instance_id=old["instance_id"], database_name=old["database_name"],
+                normalized_sql=old["normalized_sql"], sample_raw_sql=ghost,
+                sample_occurred_at=datetime(2026, 8, 26, 10, 10),
+                first_seen_at=old["occurred_at"], last_seen_at=datetime(2026, 8, 26, 10, 10),
+            )
+            db.add(fingerprint)
+            db.flush()
+            fingerprint_id = fingerprint.id
+            db.add_all([
+                SlowQueryEvent(fingerprint_id=fingerprint_id, source_key=old["source_key"], occurred_at=old["occurred_at"], query_time=6),
+                SlowQueryEvent(fingerprint_id=fingerprint_id, source_key="historical-gh-ost", occurred_at=datetime(2026, 8, 26, 10, 10), query_time=6),
+            ])
+            db.commit()
+        new_log = lock_log(ordinary, "2026-08-26T02:15:00", "2")
+        skipped_log = lock_log(ghost, "2026-08-26T02:20:00", "3")
+        service = SlowQuerySyncService(gateway=SimpleNamespace(iter_log_pages=lambda *_: [[new_log, skipped_log, new_log]]))
+        with patch("app.services.slow_query_service.SessionLocal", self.Session), patch(
+            "app.services.slow_query_service.beijing_now", return_value=now
+        ):
+            report = SlowQueryReportService()
+            self.assertEqual(report.overview(7)["event_count"], 2)
+            for expected_inserted, expected_duplicate in ((1, 1), (0, 2)):
+                run_id = self._create_run(now)
+                service._execute(run_id, raise_errors=True)
+                with self.Session() as db:
+                    run = db.query(SlowQuerySyncRun).filter(SlowQuerySyncRun.id == run_id).one()
+                    self.assertEqual(run.status, "success")
+                    self.assertEqual((run.inserted_count, run.duplicate_count, run.skipped_count), (expected_inserted, expected_duplicate, 1))
+                    item = db.query(SlowQueryFingerprint).one()
+                    self.assertEqual(item.id, fingerprint_id)
+                    self.assertEqual(item.sample_raw_sql, ordinary)
+                    self.assertEqual(db.query(SlowQueryEvent).count(), 3)
+                self.assertEqual(report.overview(7)["event_count"], 3)
 
     def test_large_page_is_committed_in_bounded_batches(self):
         now = datetime(2026, 9, 14, 11, 20)
@@ -1003,7 +1246,8 @@ class SlowQuerySyncTransactionSpec(unittest.TestCase):
                 "status": "", "keyword": "", "active_days_min": 0,
                 "rank_by": "total_time", "sort_order": "desc",
             }
-            selection = SlowQueryExportService._selection(db, filters, watermark)
+            with patch("app.services.slow_query_service.beijing_now", return_value=now):
+                selection = SlowQueryExportService._selection(db, filters, watermark)
 
         self.assertEqual([row["id"] for row in selection], sorted([first_id, second_id]))
         self.assertEqual([row["total_query_time"] for row in selection], [5.0, 5.0])
@@ -1094,7 +1338,9 @@ class SlowQuerySyncTransactionSpec(unittest.TestCase):
         service = SlowQuerySyncService(gateway=SimpleNamespace(validate_settings=lambda: None))
         with patch("app.services.slow_query_service.SessionLocal", self.Session), patch.object(
             service, "_start_window", return_value=2
-        ) as start_window:
+        ) as start_window, patch(
+            "app.services.slow_query_service.beijing_now", return_value=now
+        ):
             self.assertEqual(service.retry_failed_run(run_id, 7, "admin"), 2)
 
         start_window.assert_called_once_with(

@@ -29,6 +29,10 @@ _sync_lock = threading.Lock()
 _export_lock = threading.Lock()
 _T = TypeVar("_T")
 _CUSTOM_SYNC_LOOKBACK_DAYS = 7
+# Classify only raw incoming logs; a fingerprint's latest sample cannot prove
+# the origin of all its historical events.
+_GH_OST_LOCK_TABLES_PATTERN = r"(?i)^\s*LOCK\s*/\*\s*gh-ost\s*\*/\s*TABLES\b"
+_GH_OST_LOCK_TABLES = re.compile(_GH_OST_LOCK_TABLES_PATTERN)
 
 
 def _as_dict(value: Any) -> dict[str, Any]:
@@ -199,6 +203,8 @@ def parse_lts_log(
     content = item.get("content")
     payload = _payload_from_content(content)
     sql = str(payload.get("command_text") or "").strip()
+    if _GH_OST_LOCK_TABLES.match(sql):
+        return None
     normalized = normalize_sql(sql)
     if not normalized:
         return None
