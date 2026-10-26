@@ -966,8 +966,10 @@ h4 { color: #33415c; font-size: 14px; margin: 18px 0 9px; }
   .summary-item:nth-child(2n) { border-right: 0; }
   .summary-item:nth-last-child(-n+2) { border-bottom: 0; }
   .filter-toolbar, .filter-toolbar.governance-toolbar { align-items: stretch; display: grid; grid-template-columns: 1fr; }
-  .governance-toolbar > .el-input, .governance-toolbar > .filter-actions { grid-column: auto; }
+  .filter-toolbar > .el-input, .filter-toolbar > .filter-actions { grid-column: auto; }
   .filter-toolbar .el-input, .filter-toolbar .el-select { max-width: none; width: 100%; }
+  .slow-query-page .filter-toolbar > .el-select { max-width: none; width: 100%; }
+  .slow-query-page .filter-toolbar ::v-deep .el-select .el-input { width: 100%; }
   .filter-toolbar ::v-deep .el-radio-group { display: flex; }
   .filter-toolbar ::v-deep .el-radio-button { flex: 1; }
   .filter-toolbar ::v-deep .el-radio-button__inner { width: 100%; }

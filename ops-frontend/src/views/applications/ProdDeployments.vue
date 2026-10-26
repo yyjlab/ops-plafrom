@@ -115,6 +115,10 @@ export default {
 
 <style scoped>
 .release-mobile-list, .release-mobile-check-list, .release-mobile-detail-list { display: none; }
+.service-picker-list { width: 100%; min-width: 0; }
+.service-picker-list ::v-deep .el-checkbox { display: flex; align-items: flex-start; width: 100%; min-width: 0; max-width: 100%; white-space: normal; }
+.service-picker-list ::v-deep .el-checkbox__input { flex: 0 0 auto; margin-top: 3px; }
+.service-picker-list ::v-deep .el-checkbox__label { flex: 1 1 0%; min-width: 0; white-space: normal; overflow-wrap: anywhere; word-break: break-word; line-height: 20px; }
 
 @media (max-width: 991px) {
   .page-shell { padding: 16px; }
@@ -155,7 +159,7 @@ export default {
   .release-mobile-empty { border: 1px dashed #dce3ee; color: #8492a6; font-size: 13px; padding: 32px 16px; text-align: center; }
   .release-history-section ::v-deep .pagination-container { display: flex; justify-content: center; margin-top: 18px; }
   .service-picker-list { gap: 12px; grid-template-columns: repeat(2, minmax(0, 1fr)); max-height: calc(100vh - 290px); }
-  .service-picker-list ::v-deep .el-checkbox { overflow: hidden; text-overflow: ellipsis; }
+  .service-picker-list ::v-deep .el-checkbox { min-height: 40px; }
   .detail-summary, .log-heading { align-items: flex-start; flex-direction: column; gap: 10px; }
   .release-log-output { max-height: 40vh; }
   .jenkins-console-output { min-height: 48vh; max-height: 62vh; }
@@ -163,6 +167,9 @@ export default {
 
 @media (max-width: 390px) {
   .template-actions, .release-actions { grid-template-columns: 1fr; }
+}
+
+@media (max-width: 600px) {
   .service-picker-list { grid-template-columns: 1fr; }
 }
 </style>

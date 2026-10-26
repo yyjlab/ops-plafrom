@@ -1,5 +1,5 @@
 <template>
-  <div class="page-shell">
+  <div class="page-shell mq-publish-page">
     <div class="page-heading mq-page-heading"><div><h2>MQ 消息批量投递</h2><p>按行生成独立消息并投递到生产 RabbitMQ，投递结果仅表示消息已路由至目标队列</p></div><div class="heading-actions"><el-alert class="config-alert" :type="configured ? 'success' : 'error'" :closable="false" :title="configMessage" /><el-button icon="el-icon-refresh" :loading="loading" @click="load">刷新记录</el-button></div></div>
     <section class="publish-form">
       <div class="form-section-title">新建投递批次</div>
@@ -39,10 +39,19 @@
         <el-table-column prop="create_time" label="创建时间" width="175" />
         <el-table-column label="详情" width="80" align="center"><template slot-scope="{row}"><el-button type="text" @click="showDetail(row)">查看</el-button></template></el-table-column>
       </el-table>
+      <div v-loading="loading" class="mq-mobile-list">
+        <article v-for="row in items" :key="row.id" class="mq-mobile-card">
+          <div class="mq-mobile-card-head"><strong>批次 #{{ row.id }}</strong><el-tag size="mini" :type="statusType(row.status)">{{ statusLabel(row.status) }}</el-tag></div>
+          <dl><div><dt>Exchange</dt><dd>{{ row.exchange_name || '-' }}</dd></div><div><dt>Routing Key</dt><dd>{{ row.routing_key || '-' }}</dd></div><div><dt>消息 / 间隔</dt><dd>{{ messageSummary(row) }} · {{ row.interval_seconds }}s</dd></div><div><dt>操作人</dt><dd>{{ row.created_name || '-' }}</dd></div><div><dt>创建时间</dt><dd>{{ row.create_time || '-' }}</dd></div></dl>
+          <details v-if="formatHeaders(row.headers_json) !== '-'" class="mq-mobile-headers"><summary>查看 Header</summary><pre class="message-payload">{{ formatHeaders(row.headers_json) }}</pre></details>
+          <el-button type="primary" plain @click="showDetail(row)">查看详情</el-button>
+        </article>
+        <p v-if="!loading && !items.length" class="mq-mobile-empty">暂无投递记录</p>
+      </div>
     </section>
     <pagination v-show="total" :total="total" :page.sync="query.page" :limit.sync="query.limit" @pagination="load" />
-    <el-dialog title="消息预览" :visible.sync="previewVisible" width="820px" append-to-body><p class="preview-count">共 {{ previewData.total_count }} 条消息，以下展示前 {{ (previewData.preview || []).length }} 条最终消息体。</p><pre class="preview-output">{{ (previewData.preview || []).join('\n') }}</pre><div slot="footer"><el-button @click="previewVisible = false">关闭</el-button><el-button type="danger" @click="previewVisible = false; publish()">确认投递</el-button></div></el-dialog>
-    <el-dialog :title="`投递批次 #${detail.id || ''}`" :visible.sync="detailVisible" width="92%" append-to-body @close="closeDetail">
+    <el-dialog title="消息预览" :visible.sync="previewVisible" width="820px" custom-class="mq-preview-dialog" append-to-body><p class="preview-count">共 {{ previewData.total_count }} 条消息，以下展示前 {{ (previewData.preview || []).length }} 条最终消息体。</p><pre class="preview-output">{{ (previewData.preview || []).join('\n') }}</pre><div slot="footer"><el-button @click="previewVisible = false">关闭</el-button><el-button type="danger" @click="previewVisible = false; publish()">确认投递</el-button></div></el-dialog>
+    <el-dialog :title="`投递批次 #${detail.id || ''}`" :visible.sync="detailVisible" width="92%" custom-class="mq-detail-dialog" append-to-body @close="closeDetail">
       <div class="detail-heading"><span>{{ detail.exchange_name }} · {{ detail.routing_key }} · 间隔 {{ detail.interval_seconds }} 秒</span><div class="detail-actions"><el-input v-model.trim="payloadKeyword" clearable size="mini" class="payload-search" placeholder="搜索消息内容" /><el-button v-if="canStop" size="mini" type="danger" icon="el-icon-video-pause" :loading="stopping" @click="stop">停止后续投递</el-button><el-button size="mini" icon="el-icon-refresh" :loading="detailLoading" @click="refreshDetail">刷新</el-button></div></div>
       <div class="batch-headers"><span>通用 Header</span><pre class="message-payload batch-header-content">{{ formatHeaders(detail.headers_json) }}</pre></div>
       <el-table v-loading="detailLoading" :data="filteredDetailItems" max-height="520" class="data-table compact-table">
@@ -54,6 +63,7 @@
         <el-table-column prop="response_message" label="结果" min-width="180" show-overflow-tooltip />
         <el-table-column prop="finished_at" label="完成时间" width="175" />
       </el-table>
+      <div v-loading="detailLoading" class="mq-mobile-detail-list"><article v-for="row in filteredDetailItems" :key="row.sequence" class="mq-mobile-detail-card"><div class="mq-mobile-card-head"><strong>消息 #{{ row.sequence }}</strong><el-tag size="mini" :type="statusType(row.status)">{{ statusLabel(row.status) }}</el-tag></div><pre class="message-payload">{{ row.payload }}</pre><p>HTTP {{ row.http_status || '-' }} · 路由 {{ row.routed === null ? '-' : row.routed ? '是' : '否' }}</p><p>{{ row.response_message || '-' }}</p><p>{{ row.finished_at || '-' }}</p></article><p v-if="!detailLoading && !filteredDetailItems.length">暂无匹配消息</p></div>
       <div slot="footer"><el-button @click="detailVisible = false">关闭</el-button></div>
     </el-dialog>
   </div>
@@ -185,6 +195,42 @@ export default {
 
 <style scoped>
   .message-payload.header-popover-content { max-height: 280px; max-width: calc(100vw - 60px); width: 440px; }
-  .batch-headers { margin-bottom: 16px; min-width: 0; }.batch-headers > span { color: #66758c; display: block; font-size: 13px; margin-bottom: 8px; }.batch-headers .batch-header-content { background: #f6f8fb; border: 1px solid #e7edf5; border-radius: 4px; max-height: 180px; padding: 10px 12px; }
-  .mq-page-heading { gap: 24px; }.heading-actions { align-items: center; display: flex; gap: 16px; }.config-alert { min-width: 340px; width: 420px; }.config-alert ::v-deep .el-alert__title { font-size: 13px; }.publish-form, .history-section { border-top: 1px solid #e7edf5; margin-top: 20px; padding-top: 20px; }.form-section-title, .section-heading h3 { color: #253858; font-size: 16px; font-weight: 600; margin: 0; }.form-grid { display: grid; gap: 18px; grid-template-columns: minmax(190px, 1fr) minmax(240px, 1.2fr) minmax(160px, .6fr) minmax(180px, .8fr); max-width: 1080px; }.form-grid ::v-deep .el-input-number { width: 100%; }.header-convert-button { margin-left: 10px; padding: 0; }.input-hint, .section-heading span, .preview-count { color: #8492a6; font-size: 13px; }.input-hint { margin-top: 7px; }.actions, .detail-actions, .detail-heading, .section-heading { align-items: center; display: flex; gap: 10px; }.section-heading { justify-content: space-between; margin-bottom: 14px; }.history-section { margin-bottom: 14px; }.mq-history-table { width: 100%; }.detail-heading { color: #66758c; justify-content: space-between; margin-bottom: 14px; }.payload-search { width: 250px; }.message-payload { color: #253858; font-family: Consolas, Monaco, monospace; font-size: 12px; line-height: 18px; margin: 0; max-height: 72px; overflow: auto; white-space: pre-wrap; word-break: break-word; }.preview-output { background: #1f2d35; color: #d8e2ea; max-height: 360px; overflow: auto; padding: 14px; white-space: pre-wrap; word-break: break-word; }@media (max-width: 900px) { .mq-page-heading, .heading-actions, .detail-actions, .detail-heading, .section-heading { align-items: flex-start; flex-direction: column; }.config-alert, .payload-search { min-width: 0; width: 100%; }.form-grid { grid-template-columns: 1fr; } }
+  .batch-headers { margin-bottom: 16px; min-width: 0; }.batch-headers > span { color: #66758c; display: block; font-size: 13px; margin-bottom: 8px; }.batch-headers .batch-header-content { background: #f6f8fb; border: 1px solid #e7edf5; border-radius: 4px; max-height: 180px; padding: 10px 12px; }.mq-mobile-list, .mq-mobile-detail-list { display: none; }
+  .mq-page-heading { gap: 24px; }.heading-actions { align-items: center; display: flex; gap: 16px; }.config-alert { min-width: 340px; width: 420px; }.config-alert ::v-deep .el-alert__title { font-size: 13px; }.publish-form, .history-section { border-top: 1px solid #e7edf5; margin-top: 20px; padding-top: 20px; }.form-section-title, .section-heading h3 { color: #253858; font-size: 16px; font-weight: 600; margin: 0; }.form-grid { display: grid; gap: 18px; grid-template-columns: minmax(190px, 1fr) minmax(240px, 1.2fr) minmax(160px, .6fr) minmax(180px, .8fr); max-width: 1080px; }.form-grid ::v-deep .el-input-number { width: 100%; }.header-convert-button { margin-left: 10px; padding: 0; }.input-hint, .section-heading span, .preview-count { color: #8492a6; font-size: 13px; }.input-hint { margin-top: 7px; }.actions, .detail-actions, .detail-heading, .section-heading { align-items: center; display: flex; gap: 10px; }.section-heading { justify-content: space-between; margin-bottom: 14px; }.history-section { margin-bottom: 14px; }.mq-history-table { width: 100%; }.detail-heading { color: #66758c; justify-content: space-between; margin-bottom: 14px; }.payload-search { width: 250px; }.message-payload { color: #253858; font-family: Consolas, Monaco, monospace; font-size: 12px; line-height: 18px; margin: 0; max-height: 72px; overflow: auto; white-space: pre-wrap; word-break: break-word; }.preview-output { background: #1f2d35; color: #d8e2ea; max-height: 360px; overflow: auto; padding: 14px; white-space: pre-wrap; word-break: break-word; }
+  @media (max-width: 991px) {
+    .mq-publish-page { padding: 16px; }
+    .mq-page-heading, .heading-actions, .detail-actions, .detail-heading, .section-heading { align-items: flex-start; flex-direction: column; }
+    .config-alert, .payload-search { min-width: 0; width: 100%; }
+    .form-grid { grid-template-columns: 1fr; }
+    .mq-history-table { display: none; }
+    .mq-mobile-list, .mq-mobile-detail-list { display: grid; gap: 10px; }
+    .mq-mobile-card, .mq-mobile-detail-card { background: #fff; border: 1px solid #e7edf5; border-radius: 6px; min-width: 0; padding: 14px; }
+    .mq-mobile-card-head { align-items: flex-start; display: flex; gap: 12px; justify-content: space-between; }
+    .mq-mobile-card-head strong { color: #253858; }
+    .mq-mobile-card-head .el-tag { flex: 0 0 auto; }
+    .mq-mobile-card dl { display: grid; gap: 8px; font-size: 13px; margin: 12px 0; }
+    .mq-mobile-card dl div { display: grid; gap: 8px; grid-template-columns: 90px minmax(0, 1fr); }
+    .mq-mobile-card dt { color: #8492a6; }
+    .mq-mobile-card dd { color: #52657f; margin: 0; overflow-wrap: anywhere; }
+    .mq-mobile-headers { margin-bottom: 12px; }
+    .mq-mobile-headers summary { color: #409eff; cursor: pointer; font-size: 13px; }
+    .mq-mobile-headers .message-payload { max-height: 160px; }
+    .mq-mobile-card > .el-button { min-height: 40px; width: 100%; }
+    .mq-mobile-empty, .mq-mobile-detail-list > p { color: #8492a6; text-align: center; }
+    .mq-mobile-detail-card .message-payload { max-height: 160px; }
+    .mq-mobile-detail-card p { color: #52657f; font-size: 12px; overflow-wrap: anywhere; }
+    .mq-publish-page > .pagination-container ::v-deep .el-pagination__sizes, .mq-publish-page > .pagination-container ::v-deep .el-pagination__jump { display: none; }
+    .mq-publish-page > .pagination-container ::v-deep .el-pagination { padding: 0; white-space: normal; }
+    .mq-publish-page > .pagination-container ::v-deep .el-pagination__total { display: block; margin-bottom: 8px; }
+  }
+</style>
+
+<style>
+@media (max-width: 991px) {
+  .mq-preview-dialog, .mq-detail-dialog { margin: 12px auto !important; width: calc(100% - 24px) !important; }
+  .mq-preview-dialog .el-dialog__body, .mq-detail-dialog .el-dialog__body { max-height: calc(100vh - 130px); overflow-y: auto; padding: 16px; }
+  .mq-preview-dialog .el-dialog__footer .el-button { margin-left: 8px; }
+  .mq-detail-dialog .data-table { display: none; }
+  .mq-detail-dialog .batch-header-content { max-width: 100%; }
+}
 </style>
