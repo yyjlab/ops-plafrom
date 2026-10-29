@@ -202,6 +202,17 @@ class SlowQueryWindowSpec(unittest.TestCase):
         self.assertEqual(SlowQueryReportService._governance_period_start("quarter", now), datetime(2026, 7, 1))
         self.assertEqual(SlowQueryReportService._governance_period_start("year", now), datetime(2026, 1, 1))
 
+    def test_one_day_uses_complete_previous_beijing_day(self):
+        with patch("app.services.slow_query_service.beijing_now", return_value=datetime(2026, 10, 29, 12)):
+            self.assertEqual(
+                SlowQueryReportService._window_bounds(1),
+                (datetime(2026, 10, 28), datetime(2026, 10, 29)),
+            )
+            self.assertEqual(
+                SlowQueryReportService._window_bounds(7),
+                (datetime(2026, 10, 23), None),
+            )
+
 
 class HuaweiLtsPaginationSpec(unittest.TestCase):
     def test_multi_stream_config_deduplicates_names(self):
@@ -339,6 +350,49 @@ class SlowQuerySyncTransactionSpec(unittest.TestCase):
 
     def tearDown(self):
         self.engine.dispose()
+
+    def test_one_day_report_excludes_day_before_and_today_at_midnight(self):
+        now = datetime(2026, 10, 29, 12)
+        with self.Session() as db:
+            fingerprint = SlowQueryFingerprint(
+                fingerprint="a" * 64, instance_id="rds-1", database_name="market",
+                normalized_sql="SELECT * FROM device WHERE id = ?",
+                first_seen_at=datetime(2026, 10, 27, 23, 59, 59), last_seen_at=now,
+            )
+            db.add(fingerprint)
+            db.flush()
+            for index, occurred_at in enumerate((
+                datetime(2026, 10, 27, 23, 59, 59),
+                datetime(2026, 10, 28),
+                datetime(2026, 10, 28, 23, 59, 59),
+                datetime(2026, 10, 29),
+            )):
+                db.add(SlowQueryEvent(
+                    fingerprint_id=fingerprint.id, source_key=f"window-{index}",
+                    occurred_at=occurred_at, query_time=1,
+                ))
+            db.commit()
+            fingerprint_id = fingerprint.id
+            watermark = db.query(func.max(SlowQueryEvent.id)).scalar()
+
+        report = SlowQueryReportService()
+        with patch("app.services.slow_query_service.SessionLocal", self.Session), patch(
+            "app.services.slow_query_service.beijing_now", return_value=now
+        ):
+            self.assertEqual(report.overview(1)["event_count"], 2)
+            self.assertEqual(report.overview(1)["recurring_count"], 0)
+            self.assertEqual(report.trend(1), [{
+                "date": "2026-10-28", "event_count": 2,
+                "total_query_time": 2.0, "killed_count": 0,
+            }])
+            self.assertEqual(report.list_fingerprints(1, 1, 10)["items"][0]["event_count"], 2)
+            self.assertEqual(report.detail(fingerprint_id, 1)["event_count"], 2)
+            with self.Session() as db:
+                selection = SlowQueryExportService._selection(db, {
+                    "days": 1, "rank_by": "total_time", "sort_order": "desc"
+                }, watermark)
+            self.assertEqual(selection[0]["event_count"], 2)
+            self.assertEqual(report.overview(7)["event_count"], 4)
 
     def _create_run(self, now, window_start=None, window_end=None):
         window_start = window_start or datetime(2026, 8, 26, 10, 0)

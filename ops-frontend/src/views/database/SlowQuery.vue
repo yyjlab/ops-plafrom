@@ -43,7 +43,8 @@
     </div>
 
     <div class="page-toolbar filter-toolbar" :class="{ 'governance-toolbar': activeView === 'governance' }">
-      <el-radio-group v-if="activeView === 'issues'" v-model="query.days" size="small" @change="search">
+      <el-radio-group v-if="activeView === 'issues'" v-model="query.days" size="small" @change="changeIssuePeriod">
+        <el-radio-button :label="1">近1天</el-radio-button>
         <el-radio-button :label="7">近 7 天</el-radio-button>
         <el-radio-button :label="30">近 30 天</el-radio-button>
       </el-radio-group>
@@ -440,10 +441,12 @@ export default {
         ]
       }
       return [
-        { label: '慢 SQL 记录', value: this.formatNumber(this.overview.event_count), note: `近 ${this.query.days} 天` },
+        { label: '慢 SQL 记录', value: this.formatNumber(this.overview.event_count), note: this.query.days === 1 ? '昨日完整数据' : `近 ${this.query.days} 天` },
         { label: 'SQL 类型', value: this.formatNumber(this.overview.fingerprint_count), note: '参数归一化后' },
         { label: '慢 SQL 累计耗时', value: this.formatDuration(this.overview.total_query_time), note: '慢查询耗时之和', tone: 'warning' },
-        { label: '多日出现', value: this.formatNumber(this.overview.recurring_count), note: this.overview.recurring_count ? `至少出现 ${this.recurringDaysThreshold} 天，点击定位` : `至少出现 ${this.recurringDaysThreshold} 天`, tone: this.overview.recurring_count ? 'danger' : '', action: this.overview.recurring_count ? 'recurring' : '' },
+        this.query.days === 1
+          ? { label: '多日出现', value: '-', note: '至少需 2 天，切换近 7 天查看' }
+          : { label: '多日出现', value: this.formatNumber(this.overview.recurring_count), note: this.overview.recurring_count ? `至少出现 ${this.recurringDaysThreshold} 天，点击定位` : `至少出现 ${this.recurringDaysThreshold} 天`, tone: this.overview.recurring_count ? 'danger' : '', action: this.overview.recurring_count ? 'recurring' : '' },
         { label: '待认领', value: this.formatNumber(governance.pending), note: '尚未开始处理', tone: governance.pending ? 'warning' : '' },
         { label: '治理中', value: this.formatNumber(governance.processing), note: '已有负责人跟进' }
       ]
@@ -549,6 +552,10 @@ export default {
       this.query.page = 1
       if (this.activeView === 'governance') this.resetGovernancePage()
       else this.loadAll()
+    },
+    changeIssuePeriod() {
+      if (this.query.days === 1) this.query.active_days_min = 0
+      this.search()
     },
     resetFilters() {
       this.query = { days: 7, page: 1, limit: 10, instance_id: '', database_name: '', project_group: '', status: '', keyword: '', active_days_min: 0, rank_by: 'total_time', sort_order: 'desc' }

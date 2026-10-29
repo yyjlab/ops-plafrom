@@ -918,6 +918,14 @@ class SlowQueryReportService:
         return datetime.combine(beijing_now().date() - timedelta(days=days - 1), time.min)
 
     @staticmethod
+    def _window_bounds(days: int) -> tuple[datetime, datetime | None]:
+        today = beijing_now().date()
+        if days == 1:
+            end = datetime.combine(today, time.min)
+            return end - timedelta(days=1), end
+        return datetime.combine(today - timedelta(days=days - 1), time.min), None
+
+    @staticmethod
     def _governance_period_start(period: str, now: datetime) -> datetime:
         if period == "year":
             return datetime(now.year, 1, 1)
@@ -954,11 +962,15 @@ class SlowQueryReportService:
         status: str = "",
         keyword: str = "",
         active_days_min: int = 0,
+        end: datetime | None = None,
     ):
         stats = db.query(
             SlowQueryEvent.fingerprint_id.label("fingerprint_id"),
             func.count(func.distinct(func.date(SlowQueryEvent.occurred_at))).label("active_days"),
-        ).filter(SlowQueryEvent.occurred_at >= start).group_by(
+        ).filter(SlowQueryEvent.occurred_at >= start)
+        if end is not None:
+            stats = stats.filter(SlowQueryEvent.occurred_at < end)
+        stats = stats.group_by(
             SlowQueryEvent.fingerprint_id
         ).subquery()
         query = db.query(stats.c.fingerprint_id).join(
@@ -997,9 +1009,9 @@ class SlowQueryReportService:
     ) -> dict[str, Any]:
         db = SessionLocal()
         try:
-            start = self._window_start(days)
+            start, end = self._window_bounds(days)
             fingerprint_ids = self._filtered_fingerprint_ids(
-                db, start, instance_id, database_name, project_group, status, keyword, active_days_min
+                db, start, instance_id, database_name, project_group, status, keyword, active_days_min, end
             )
             totals = db.query(
                 func.count(SlowQueryEvent.id),
@@ -1009,13 +1021,18 @@ class SlowQueryReportService:
             ).filter(
                 SlowQueryEvent.occurred_at >= start,
                 SlowQueryEvent.fingerprint_id.in_(db.query(fingerprint_ids.c.fingerprint_id)),
-            ).one()
-            recurring = db.query(SlowQueryEvent.fingerprint_id).filter(
-                SlowQueryEvent.occurred_at >= start,
-                SlowQueryEvent.fingerprint_id.in_(db.query(fingerprint_ids.c.fingerprint_id)),
-            ).group_by(SlowQueryEvent.fingerprint_id).having(
-                func.count(func.distinct(func.date(SlowQueryEvent.occurred_at))) >= min(5, days)
-            ).count()
+            )
+            if end is not None:
+                totals = totals.filter(SlowQueryEvent.occurred_at < end)
+            totals = totals.one()
+            recurring = 0
+            if days > 1:
+                recurring = db.query(SlowQueryEvent.fingerprint_id).filter(
+                    SlowQueryEvent.occurred_at >= start,
+                    SlowQueryEvent.fingerprint_id.in_(db.query(fingerprint_ids.c.fingerprint_id)),
+                ).group_by(SlowQueryEvent.fingerprint_id).having(
+                    func.count(func.distinct(func.date(SlowQueryEvent.occurred_at))) >= min(5, days)
+                ).count()
             databases = db.query(func.count(func.distinct(SlowQueryFingerprint.database_name))).filter(
                 SlowQueryFingerprint.id.in_(db.query(fingerprint_ids.c.fingerprint_id))
             ).scalar() or 0
@@ -1047,9 +1064,9 @@ class SlowQueryReportService:
     ) -> list[dict[str, Any]]:
         db = SessionLocal()
         try:
-            start = self._window_start(days)
+            start, end = self._window_bounds(days)
             fingerprint_ids = self._filtered_fingerprint_ids(
-                db, start, instance_id, database_name, project_group, status, keyword, active_days_min
+                db, start, instance_id, database_name, project_group, status, keyword, active_days_min, end
             )
             rows = db.query(
                 func.date(SlowQueryEvent.occurred_at).label("day"),
@@ -1060,6 +1077,8 @@ class SlowQueryReportService:
                 SlowQueryEvent.occurred_at >= start,
                 SlowQueryEvent.fingerprint_id.in_(db.query(fingerprint_ids.c.fingerprint_id)),
             )
+            if end is not None:
+                rows = rows.filter(SlowQueryEvent.occurred_at < end)
             rows = rows.group_by(
                 func.date(SlowQueryEvent.occurred_at)
             ).order_by(func.date(SlowQueryEvent.occurred_at)).all()
@@ -1352,7 +1371,7 @@ class SlowQueryReportService:
     ) -> dict[str, Any]:
         db = SessionLocal()
         try:
-            start = self._window_start(days)
+            start, end = self._window_bounds(days)
             stats = db.query(
                 SlowQueryEvent.fingerprint_id.label("fingerprint_id"),
                 func.count(SlowQueryEvent.id).label("event_count"),
@@ -1364,7 +1383,10 @@ class SlowQueryReportService:
                 func.max(SlowQueryEvent.rows_examined).label("max_rows_examined"),
                 func.sum(SlowQueryEvent.killed).label("killed_count"),
                 func.max(SlowQueryEvent.occurred_at).label("last_seen_at"),
-            ).filter(SlowQueryEvent.occurred_at >= start).group_by(SlowQueryEvent.fingerprint_id).subquery()
+            ).filter(SlowQueryEvent.occurred_at >= start)
+            if end is not None:
+                stats = stats.filter(SlowQueryEvent.occurred_at < end)
+            stats = stats.group_by(SlowQueryEvent.fingerprint_id).subquery()
             query = db.query(SlowQueryFingerprint, stats).join(stats, stats.c.fingerprint_id == SlowQueryFingerprint.id)
             if instance_id:
                 query = query.filter(SlowQueryFingerprint.instance_id == instance_id)
@@ -1439,7 +1461,7 @@ class SlowQueryReportService:
             item = db.query(SlowQueryFingerprint).filter(SlowQueryFingerprint.id == fingerprint_id).first()
             if not item:
                 raise ValueError("慢 SQL 指纹不存在")
-            start = self._window_start(days)
+            start, end = self._window_bounds(days)
             stats = db.query(
                 func.count(SlowQueryEvent.id),
                 func.count(func.distinct(func.date(SlowQueryEvent.occurred_at))),
@@ -1449,11 +1471,17 @@ class SlowQueryReportService:
                 func.coalesce(func.avg(SlowQueryEvent.rows_examined), 0),
                 func.coalesce(func.max(SlowQueryEvent.rows_examined), 0),
                 func.coalesce(func.sum(SlowQueryEvent.killed), 0),
-            ).filter(SlowQueryEvent.fingerprint_id == fingerprint_id, SlowQueryEvent.occurred_at >= start).one()
+            ).filter(SlowQueryEvent.fingerprint_id == fingerprint_id, SlowQueryEvent.occurred_at >= start)
+            if end is not None:
+                stats = stats.filter(SlowQueryEvent.occurred_at < end)
+            stats = stats.one()
             events = db.query(SlowQueryEvent).filter(
                 SlowQueryEvent.fingerprint_id == fingerprint_id,
                 SlowQueryEvent.occurred_at >= start,
-            ).order_by(SlowQueryEvent.occurred_at.desc()).limit(5).all()
+            )
+            if end is not None:
+                events = events.filter(SlowQueryEvent.occurred_at < end)
+            events = events.order_by(SlowQueryEvent.occurred_at.desc()).limit(5).all()
             return {
                 "id": item.id,
                 "fingerprint": item.fingerprint,
@@ -1798,7 +1826,7 @@ class SlowQueryExportService:
 
     @staticmethod
     def _selection(db: Any, filters: dict[str, Any], watermark: int) -> list[dict[str, Any]]:
-        start = SlowQueryReportService._window_start(int(filters["days"]))
+        start, end = SlowQueryReportService._window_bounds(int(filters["days"]))
         stats = db.query(
             SlowQueryEvent.fingerprint_id.label("fingerprint_id"),
             func.count(SlowQueryEvent.id).label("event_count"),
@@ -1812,7 +1840,10 @@ class SlowQueryExportService:
         ).filter(
             SlowQueryEvent.occurred_at >= start,
             SlowQueryEvent.id <= watermark,
-        ).group_by(SlowQueryEvent.fingerprint_id).subquery()
+        )
+        if end is not None:
+            stats = stats.filter(SlowQueryEvent.occurred_at < end)
+        stats = stats.group_by(SlowQueryEvent.fingerprint_id).subquery()
         query = db.query(
             SlowQueryFingerprint.id.label("fingerprint_id"),
             stats.c.event_count,
