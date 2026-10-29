@@ -78,6 +78,7 @@ class ReleaseItem(AuditColumns, Base):
     triggered_at = Column(DateTime, nullable=True)
     finished_at = Column(DateTime, nullable=True)
     deploy_mode = Column(String(20), nullable=False, default="jenkins", comment="jenkins/k8s")
+    frontend_publish_mode = Column(String(20), nullable=False, default="", comment="生产前端：legacy/preprod/build；空为历史记录")
     namespace = Column(String(100), nullable=False, default="")
     container_name = Column(String(200), nullable=False, default="")
     previous_image = Column(String(1000), nullable=False, default="")

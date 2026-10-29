@@ -12,7 +12,7 @@ from app.db.session import engine
 from app.models.application import Application, ReleaseBatch, ReleaseItem, ReleaseLog, ReleaseServiceTemplate
 from app.schemas.application import ApplicationServiceCreate, ApplicationServiceUpdate, PreReleaseCreate, ReleaseServiceTemplateCreate
 from app.schemas.common import ApiResponse
-from app.services.release_service import default_interval, get_jenkins_console_tail, parse_jobs, precheck_release, refresh_jenkins_statuses, request_prod_release_stop, start_pre_release, start_prod_release, validate_pre_jenkins_settings, validate_prod_release_settings
+from app.services.release_service import default_interval, get_jenkins_console_tail, parse_jobs, precheck_release, refresh_jenkins_statuses, request_prod_release_stop, start_pre_release, start_prod_release, validate_confirmed_frontend_modes, validate_frontend_build_jobs, validate_pre_jenkins_settings, validate_prod_release_settings
 from app.services.release_status_service import ReleaseStatusService
 
 router = APIRouter(prefix="/api/v1", tags=["应用发布"])
@@ -95,7 +95,7 @@ def _release_service_template_dict(item: ReleaseServiceTemplate) -> dict:
 
 
 def _item_dict(item: ReleaseItem) -> dict:
-    return {"id": item.id, "job_name": item.job_name, "sequence": item.sequence, "status": item.status, "http_status": item.http_status, "jenkins_queue_url": item.jenkins_queue_url, "jenkins_queue_id": item.jenkins_queue_id, "jenkins_build_number": item.jenkins_build_number, "jenkins_build_url": item.jenkins_build_url, "jenkins_result": item.jenkins_result, "jenkins_building": item.jenkins_building, "response_message": item.response_message, "triggered_at": format_datetime(item.triggered_at), "finished_at": format_datetime(item.finished_at), "deploy_mode": item.deploy_mode, "namespace": item.namespace, "container_name": item.container_name, "previous_image": item.previous_image, "target_image": item.target_image, "rollout_status": item.rollout_status}
+    return {"id": item.id, "job_name": item.job_name, "sequence": item.sequence, "status": item.status, "http_status": item.http_status, "jenkins_queue_url": item.jenkins_queue_url, "jenkins_queue_id": item.jenkins_queue_id, "jenkins_build_number": item.jenkins_build_number, "jenkins_build_url": item.jenkins_build_url, "jenkins_result": item.jenkins_result, "jenkins_building": item.jenkins_building, "response_message": item.response_message, "triggered_at": format_datetime(item.triggered_at), "finished_at": format_datetime(item.finished_at), "deploy_mode": item.deploy_mode, "frontend_publish_mode": item.frontend_publish_mode, "namespace": item.namespace, "container_name": item.container_name, "previous_image": item.previous_image, "target_image": item.target_image, "rollout_status": item.rollout_status}
 
 
 def _release_result(status: str) -> tuple[str, str]:
@@ -371,6 +371,8 @@ def get_pre_release(batch_id: int, db: Session = Depends(get_db), _=Depends(requ
 @router.post("/pre-releases/precheck")
 def precheck_pre_release(data: PreReleaseCreate, _=Depends(require_system_admin)):
     try:
+        if data.build_jobs:
+            raise ValueError("预发发布不支持指定生产前端编译方式")
         validate_pre_jenkins_settings()
         jobs = parse_jobs(data.jobs_content)
     except ValueError as exc:
@@ -405,6 +407,8 @@ def get_pre_release_jenkins_console(item_id: int, lines: int = Query(500, ge=50,
 @router.post("/pre-releases")
 def create_pre_release(data: PreReleaseCreate, db: Session = Depends(get_db), current_user=Depends(require_system_admin)):
     try:
+        if data.build_jobs:
+            raise ValueError("预发发布不支持指定生产前端编译方式")
         validate_pre_jenkins_settings()
         jobs = parse_jobs(data.jobs_content)
         precheck = precheck_release("pre", data.release_type, jobs)
@@ -557,10 +561,11 @@ def stop_prod_release(batch_id: int, db: Session = Depends(get_db), current_user
 def precheck_prod_release(data: PreReleaseCreate, _=Depends(require_system_admin)):
     try:
         jobs = parse_jobs(data.jobs_content)
+        build_jobs = validate_frontend_build_jobs(data.release_type, jobs, data.build_jobs)
         validate_prod_release_settings(data.release_type, jobs)
     except ValueError as exc:
         return ApiResponse.error(str(exc))
-    return ApiResponse.ok(data=precheck_release("prod", data.release_type, jobs), msg="发布前检查完成")
+    return ApiResponse.ok(data=precheck_release("prod", data.release_type, jobs, build_jobs), msg="发布前检查完成")
 
 
 @router.post("/prod-releases/{batch_id}/refresh-jenkins-status")
@@ -591,8 +596,9 @@ def get_prod_release_jenkins_console(item_id: int, lines: int = Query(500, ge=50
 def create_prod_release(data: PreReleaseCreate, db: Session = Depends(get_db), current_user=Depends(require_system_admin)):
     try:
         jobs = parse_jobs(data.jobs_content)
+        build_jobs = validate_frontend_build_jobs(data.release_type, jobs, data.build_jobs)
         validate_prod_release_settings(data.release_type, jobs)
-        precheck = precheck_release("prod", data.release_type, jobs)
+        precheck = precheck_release("prod", data.release_type, jobs, build_jobs)
     except ValueError as exc:
         return ApiResponse.error(str(exc))
     jobs_to_release, failed_items = _select_releasable_jobs(jobs, precheck, data.skip_failed_precheck)
@@ -600,10 +606,14 @@ def create_prod_release(data: PreReleaseCreate, db: Session = Depends(get_db), c
         return ApiResponse.error("发布前检查未通过，请先点击发布前检查查看失败项")
     if not jobs_to_release:
         return ApiResponse.error("发布前检查未通过，没有可发布的服务")
+    try:
+        checked_modes = validate_confirmed_frontend_modes(jobs_to_release, data.confirmed_frontend_modes, precheck) if data.release_type == "frontend" else {}
+    except ValueError as exc:
+        return ApiResponse.error(str(exc))
     batch = _new_release_batch(db, environment="prod", release_type=data.release_type, branch=data.branch.strip(), interval_seconds=data.interval_seconds, source_content="\n".join(jobs_to_release), total_count=len(jobs_to_release), triggered_by=current_user.id, triggered_name=current_user.username, create_user=current_user.id, update_user=current_user.id)
     for sequence, job_name in enumerate(jobs_to_release, start=1):
         mode = "jenkins" if data.release_type == "frontend" or job_name == "mall-back" else "k8s"
-        db.add(ReleaseItem(release_batch_id=batch.id, job_name=job_name, sequence=sequence, deploy_mode=mode, create_user=current_user.id, update_user=current_user.id))
+        db.add(ReleaseItem(release_batch_id=batch.id, job_name=job_name, sequence=sequence, deploy_mode=mode, frontend_publish_mode=checked_modes[job_name] if data.release_type == "frontend" else "", create_user=current_user.id, update_user=current_user.id))
     _record_skipped_precheck_jobs(db, batch, failed_items, current_user.id)
     db.commit()
     db.refresh(batch)

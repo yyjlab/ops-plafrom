@@ -69,3 +69,5 @@ class PreReleaseCreate(BaseModel):
     interval_seconds: int = Field(ge=0, le=600)
     jobs_content: str = Field(min_length=1, max_length=20000)
     skip_failed_precheck: bool = False
+    build_jobs: list[str] = Field(default_factory=list, max_length=200)
+    confirmed_frontend_modes: dict[str, Literal["legacy", "preprod", "build"]] = Field(default_factory=dict, max_length=200)

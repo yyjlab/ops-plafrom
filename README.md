@@ -39,7 +39,7 @@
 | 数据库 | 慢 SQL 治理 | LTS 每日/管理员手动同步、SQL 指纹归类、趋势与 Top 排行、性能明细、最近原始 SQL 定位样本复制、项目组/负责人协作和治理成效。 |
 | 任务计划 | 任务管理 | 管理 Shell/Python 脚本、Cron、手动执行、超时和失败通知。 |
 | 应用发布 | 预发发布 | 发布前检查、按间隔触发 Jenkins Job、批次/明细/控制台日志、可跳过检查失败项。 |
-| 应用发布 | 生产发布 | 前端 Jenkins 发布；后端 SWR 最新镜像发布、Kubernetes 滚动等待、停止后续下发。 |
+| 应用发布 | 生产发布 | 前端 Jenkins 同批次支持默认同步预发与个别服务按分支编译，未改造 Job 沿用原逻辑；后端 SWR 最新镜像发布、Kubernetes 滚动等待、停止后续下发。 |
 | 应用发布 | 后端发布状态 | 查询最近发布服务的 Deployment/Pod 健康状态、运行时长和日志。 |
 | 应用工具 | MQ 消息批量投递 | RabbitMQ Header、原样 JSON/模板消息、逐行投递、持久化、发送间隔和记录查询。 |
 | 系统管理 | 系统配置与审计 | SMTP、钉钉等运行配置；用户、角色、操作日志与保留期清理。 |
@@ -216,9 +216,11 @@ Get-Content -Raw ops-backend/app/sql/006_slow_query.sql | mysql -u ops_user -p o
 Get-Content -Raw ops-backend/app/sql/007_slow_query_governance_time.sql | mysql -u ops_user -p ops
 Get-Content -Raw ops-backend/app/sql/008_slow_query_governance_history.sql | mysql -u ops_user -p ops
 Get-Content -Raw ops-backend/app/sql/009_slow_query_project_group.sql | mysql -u ops_user -p ops
-# 010 为新增列：先按文件注释执行 SHOW COLUMNS 确认缺列后再执行。
-Get-Content -Raw ops-backend/app/sql/010_slow_query_location_sample.sql | mysql -u ops_user -p ops
 ```
+
+`007`、`009` 与 `002` 一样是一次性 `ALTER TABLE`。只执行目标库尚未应用的脚本；执行前检查目标列和索引，执行后核对结构，不要重复运行。`009` 分别修改两张表：若中途失败，先检查两张表的实际结构，再单独处理未完成的部分，不要重跑整个文件。历史治理时间保持 `NULL`、历史项目组保持空值，不凭其他字段猜测回填。
+
+生产前端发布模式新增的 `release_item.frontend_publish_mode` 已由上线方手工升级，因此一次性脚本未保留在仓库。其他已有环境部署新版后端前需先核对该列；若缺失，应参照 `001_init_schema.sql` 中的字段定义生成并审核升级 SQL，不要重跑完整初始化脚本。
 
 后端启动时只会创建缺失表，不会自动执行 `ALTER TABLE`、删除列、索引或历史数据。
 

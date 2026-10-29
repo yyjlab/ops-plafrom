@@ -137,6 +137,7 @@ CREATE TABLE IF NOT EXISTS `release_item` (
   `triggered_at` DATETIME DEFAULT NULL COMMENT '开始触发发布时间',
   `finished_at` DATETIME DEFAULT NULL COMMENT '本服务处理完成时间',
   `deploy_mode` VARCHAR(20) NOT NULL DEFAULT 'jenkins' COMMENT '发布方式：jenkins 或 k8s',
+  `frontend_publish_mode` VARCHAR(20) NOT NULL DEFAULT '' COMMENT '生产前端方式：legacy/preprod/build；空为历史记录',
   `namespace` VARCHAR(100) NOT NULL DEFAULT '' COMMENT 'Kubernetes 命名空间',
   `container_name` VARCHAR(200) NOT NULL DEFAULT '' COMMENT '容器名称',
   `previous_image` VARCHAR(1000) NOT NULL DEFAULT '' COMMENT '发布前镜像',

@@ -119,7 +119,7 @@ def _jenkins_job_builds_endpoint(base_url: str, job_name: str) -> str:
 
 
 def _jenkins_job_info_endpoint(base_url: str, job_name: str) -> str:
-    tree = "name,url,buildable,property[parameterDefinitions[name,type,defaultParameterValue[value]]]"
+    tree = "name,url,buildable,property[parameterDefinitions[name,type,choices]]"
     return f"{base_url.rstrip('/')}/job/{_job_path(job_name)}/api/json?tree={quote(tree, safe='[]=,')}"
 
 
@@ -498,8 +498,10 @@ def _trigger_job(job_name: str, branch: str, release_type: str) -> tuple[int, st
     )
 
 
-def _trigger_prod_job(job_name: str, branch: str, release_type: str) -> tuple[int, str, str]:
+def _trigger_prod_job(job_name: str, branch: str, release_type: str, frontend_publish_mode: str = "") -> tuple[int, str, str]:
     parameters = [{"name": "branch", "value": branch}]
+    if release_type == "frontend" and frontend_publish_mode in {"preprod", "build"}:
+        parameters.append({"name": "deploy_mode", "value": frontend_publish_mode})
     if release_type == "backend" and job_name == "mall-back":
         parameters.append({"name": "env", "value": "PROD"})
     return _trigger_jenkins_job(
@@ -513,17 +515,46 @@ def _trigger_prod_job(job_name: str, branch: str, release_type: str) -> tuple[in
     )
 
 
-def _jenkins_parameter_names(job_data: dict) -> set[str]:
-    names = set()
+def _jenkins_parameter_definitions(job_data: dict) -> dict[str, dict]:
+    definitions = {}
     for prop in job_data.get("property") or []:
         for definition in prop.get("parameterDefinitions") or []:
             name = definition.get("name")
             if name:
-                names.add(name)
-    return names
+                definitions[name] = definition
+    return definitions
 
 
-def _check_jenkins_job(base_url: str, username: str, password: str, timeout: int, verify_tls: bool, job_name: str, required_parameters: set[str]) -> dict:
+def _jenkins_choice_values(definition: dict) -> set[str]:
+    choices = definition.get("choices")
+    if isinstance(choices, str):
+        return {choice.strip() for choice in choices.splitlines() if choice.strip()}
+    if isinstance(choices, list):
+        return {choice.strip() for choice in choices if isinstance(choice, str) and choice.strip()}
+    return set()
+
+
+def validate_frontend_build_jobs(release_type: str, jobs: list[str], build_jobs: list[str]) -> set[str]:
+    if build_jobs and release_type != "frontend":
+        raise ValueError("只有生产前端发布可指定按分支编译的服务")
+    if len(build_jobs) != len(set(build_jobs)) or any(job not in jobs for job in build_jobs):
+        raise ValueError("按分支编译的服务必须是本批次中不重复的服务名称")
+    return set(build_jobs)
+
+
+def validate_confirmed_frontend_modes(jobs: list[str], confirmed_modes: dict[str, str], precheck: dict) -> dict[str, str]:
+    current_modes = {item["name"]: item.get("publish_mode", "") for item in precheck["items"]}
+    if set(confirmed_modes) - set(current_modes):
+        raise ValueError("已确认的服务与当前批次不一致，请重新进行发布前检查并确认")
+    for job_name in jobs:
+        if job_name not in confirmed_modes:
+            raise ValueError(f"{job_name} 缺少已确认的发布方式，请重新进行发布前检查并确认")
+        if confirmed_modes[job_name] != current_modes.get(job_name):
+            raise ValueError(f"{job_name} 发布方式已变化（已确认 {confirmed_modes[job_name]}，当前 {current_modes.get(job_name) or '无法判断'}），请重新进行发布前检查并确认")
+    return {job_name: confirmed_modes[job_name] for job_name in jobs}
+
+
+def _check_jenkins_job(base_url: str, username: str, password: str, timeout: int, verify_tls: bool, job_name: str, required_parameters: set[str], frontend_mode: str | None = None) -> dict:
     result = {"name": job_name, "target": "jenkins", "ok": True, "checks": []}
     status_code, job_data, message = _jenkins_json(_jenkins_job_info_endpoint(base_url, job_name), base_url, username, password, timeout, verify_tls)
     if status_code == 404:
@@ -539,15 +570,33 @@ def _check_jenkins_job(base_url: str, username: str, password: str, timeout: int
         result["checks"].append({"name": "Jenkins Job", "ok": False, "message": "Job 当前不可构建"})
     else:
         result["checks"].append({"name": "Jenkins Job", "ok": True, "message": "Job 可访问且可构建"})
-    parameter_names = _jenkins_parameter_names(job_data)
+    definitions = _jenkins_parameter_definitions(job_data)
     for parameter in sorted(required_parameters):
-        ok = parameter in parameter_names
+        ok = parameter in definitions
         result["ok"] = result["ok"] and ok
         result["checks"].append({"name": f"参数 {parameter}", "ok": ok, "message": "已配置" if ok else "缺少该构建参数"})
+    if frontend_mode is not None:
+        mode_definition = definitions.get("deploy_mode")
+        choices = _jenkins_choice_values(mode_definition) if mode_definition else set()
+        available_modes = [mode for mode in ("preprod", "build") if mode in choices] if mode_definition else ["legacy"]
+        selected_mode = "build" if frontend_mode == "build" else ("preprod" if mode_definition else "legacy")
+        result["publish_mode"] = selected_mode
+        result["available_publish_modes"] = available_modes
+        if mode_definition and "preprod" not in choices:
+            reason = "deploy_mode 未提供可识别的 preprod 选项，请检查 Jenkins 参数配置"
+        elif selected_mode not in available_modes:
+            reason = "该 Job 未配置可选的 build 发布方式" if selected_mode == "build" else "该 Job 不支持所选发布方式"
+        elif frontend_mode not in {"auto", selected_mode}:
+            reason = f"Job 发布方式已变化：原计划 {frontend_mode}，当前 {selected_mode}"
+        else:
+            reason = "已配置，按原 Job 逻辑" if selected_mode == "legacy" else f"已配置，发布方式 {selected_mode}"
+        ok = not (mode_definition and "preprod" not in choices) and selected_mode in available_modes and frontend_mode in {"auto", selected_mode}
+        result["ok"] = result["ok"] and ok
+        result["checks"].append({"name": "发布方式", "ok": ok, "message": reason})
     return result
 
 
-def precheck_release(environment: str, release_type: str, jobs: list[str]) -> dict:
+def precheck_release(environment: str, release_type: str, jobs: list[str], build_jobs: set[str] | None = None) -> dict:
     if environment == "prod":
         base_url, username, password, timeout, verify_tls = (
             settings.jenkins_prod_url,
@@ -586,8 +635,24 @@ def precheck_release(environment: str, release_type: str, jobs: list[str]) -> di
         required_parameters = {"branch"}
         if release_type == "backend" and job_name == "mall-back":
             required_parameters.add("env")
-        items.append(_check_jenkins_job(base_url, username, password, timeout, verify_tls, job_name, required_parameters))
+        frontend_mode = ("build" if job_name in (build_jobs or set()) else "auto") if environment == "prod" and release_type == "frontend" else None
+        items.append(_check_jenkins_job(base_url, username, password, timeout, verify_tls, job_name, required_parameters, frontend_mode))
     return {"ok": all(item["ok"] for item in items), "items": items}
+
+
+def _trigger_checked_prod_frontend_job(job_name: str, branch: str, publish_mode: str) -> tuple[int, str, str]:
+    # Historical queued rows have no recorded mode; preserve their original trigger behavior.
+    if publish_mode:
+        check = _check_jenkins_job(
+            settings.jenkins_prod_url, settings.jenkins_prod_username,
+            settings.jenkins_prod_api_token or settings.jenkins_prod_password,
+            settings.jenkins_prod_timeout_seconds, settings.jenkins_prod_verify_tls,
+            job_name, {"branch"}, publish_mode,
+        )
+        if not check["ok"]:
+            reason = "；".join(row["message"] for row in check["checks"] if not row["ok"])
+            raise ValueError(f"触发前 Jenkins 配置检查未通过：{reason}")
+    return _trigger_prod_job(job_name, branch, "frontend", publish_mode)
 
 
 def _latest_swr_image(repository: str) -> str:
@@ -811,7 +876,9 @@ def _run_prod_release(batch_id: int) -> None:
             try:
                 if batch.release_type == "frontend":
                     item.deploy_mode = "jenkins"
-                    status_code, queue_url, message = _trigger_prod_job(item.job_name, batch.branch, "frontend")
+                    mode_label = item.frontend_publish_mode or "历史方式未记录"
+                    _write_log(db, batch, f"准备触发生产前端 Jenkins：方式 {mode_label}，分支 {batch.branch}", item=item)
+                    status_code, queue_url, message = _trigger_checked_prod_frontend_job(item.job_name, batch.branch, item.frontend_publish_mode)
                     item.http_status, item.jenkins_queue_url, item.response_message = status_code or None, queue_url, message[:4000]
                     item.jenkins_queue_id = _extract_queue_id(queue_url)
                     item.status = "triggered" if status_code in {200, 201} else "failed"
