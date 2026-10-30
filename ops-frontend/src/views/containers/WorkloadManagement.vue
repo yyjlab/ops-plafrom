@@ -75,7 +75,7 @@
         <el-table-column prop="created_name" label="操作人" width="130" show-overflow-tooltip />
         <el-table-column prop="create_time" label="发起时间" width="165" />
         <el-table-column prop="finished_at" label="完成时间" width="165" />
-        <el-table-column label="详情" width="75" fixed="right"><template slot-scope="{ row }"><el-button v-if="row.operation_type === 'image'" type="text" @click="operationDetail = row; operationDetailVisible = true">查看</el-button></template></el-table-column>
+        <el-table-column label="详情" width="75" fixed="right"><template slot-scope="{ row }"><el-button type="text" @click="operationDetail = row; operationDetailVisible = true">查看</el-button></template></el-table-column>
       </el-table>
     </section>
 
@@ -114,8 +114,32 @@
       <span slot="footer"><el-button :disabled="submitting" @click="imageVisible = false">取消</el-button><el-button type="danger" :loading="submitting" :disabled="!canSubmitImage" @click="submitImage">确认切换版本</el-button></span>
     </el-dialog>
 
-    <el-dialog title="版本切换记录" :visible.sync="operationDetailVisible" width="640px" custom-class="workload-confirm-dialog" append-to-body>
-      <dl class="image-operation-detail"><dt>工作负载</dt><dd>{{ operationDetail.deployment_name }}</dd><dt>容器</dt><dd>{{ operationDetail.container_name }}</dd><dt>切换前镜像</dt><dd>{{ operationDetail.previous_image }}</dd><dt>目标镜像</dt><dd>{{ operationDetail.target_image }}</dd><dt>操作原因</dt><dd>{{ operationDetail.reason }}</dd><dt>操作人</dt><dd>{{ operationDetail.created_name }}</dd><dt>结果</dt><dd>{{ operationStatusLabel(operationDetail.status) }} · {{ operationDetail.message }}</dd><dt>发起时间</dt><dd>{{ operationDetail.create_time }}</dd><dt>完成时间</dt><dd>{{ operationDetail.finished_at || '-' }}</dd></dl>
+    <el-dialog :title="`${operationTypeLabel(operationDetail.operation_type) || '操作'}详情`" :visible.sync="operationDetailVisible" width="640px" custom-class="workload-confirm-dialog workload-detail-dialog" append-to-body>
+      <dl class="operation-detail">
+        <dt>操作编号</dt><dd>{{ operationDetail.id || '-' }}</dd>
+        <dt>环境 / 命名空间</dt><dd>生产 / {{ operationDetail.namespace || 'default' }}</dd>
+        <dt>工作负载名称</dt><dd>{{ operationDetail.deployment_name || '-' }}</dd>
+        <dt>操作类型</dt><dd>{{ operationTypeLabel(operationDetail.operation_type) }}</dd>
+        <template v-if="operationDetail.operation_type === 'scale'">
+          <dt>副本变化</dt><dd>{{ replicaChange(operationDetail) }}</dd>
+        </template>
+        <template v-else-if="operationDetail.previous_replicas !== null && operationDetail.previous_replicas !== undefined">
+          <dt>操作时副本数</dt><dd>{{ operationDetail.previous_replicas }}</dd>
+        </template>
+        <template v-if="operationDetail.operation_type === 'image'">
+          <dt>容器</dt><dd>{{ operationDetail.container_name || '-' }}</dd>
+          <dt>切换前镜像</dt><dd>{{ operationDetail.previous_image || '-' }}</dd>
+          <dt>目标镜像</dt><dd>{{ operationDetail.target_image || '-' }}</dd>
+          <dt>操作原因</dt><dd>{{ operationDetail.reason || '-' }}</dd>
+        </template>
+        <dt v-if="operationDetail.expected_generation">目标 Deployment 版本代数</dt><dd v-if="operationDetail.expected_generation">{{ operationDetail.expected_generation }}</dd>
+        <dt>状态</dt><dd><el-tag :type="operationStatusType(operationDetail.status)" size="small">{{ operationStatusLabel(operationDetail.status) }}</el-tag></dd>
+        <dt>执行信息</dt><dd>{{ operationDetail.message || '-' }}</dd>
+        <dt>操作人</dt><dd>{{ operationDetail.created_name || '-' }}</dd>
+        <dt>发起时间</dt><dd>{{ operationDetail.create_time || '-' }}</dd>
+        <dt>开始时间</dt><dd>{{ operationDetail.started_at || '-' }}</dd>
+        <dt>完成时间</dt><dd>{{ operationDetail.finished_at || '-' }}</dd>
+      </dl>
       <span slot="footer"><el-button @click="operationDetailVisible = false">关闭</el-button></span>
     </el-dialog>
   </div>
@@ -345,9 +369,9 @@ export default {
 .image-reference { margin: 0; color: #52657f; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
 .version-list-actions { display: flex; gap: 16px; }
 .version-error { color: #d9534f; font-size: 13px; line-height: 1.6; margin-bottom: 0; overflow-wrap: anywhere; }
-.image-operation-detail { margin: 0; }
-.image-operation-detail dt { color: #8492a6; font-size: 13px; margin-bottom: 6px; }
-.image-operation-detail dd { color: #253858; line-height: 1.6; margin: 0 0 16px; overflow-wrap: anywhere; white-space: pre-wrap; }
+.operation-detail { margin: 0; }
+.operation-detail dt { color: #8492a6; font-size: 13px; margin-bottom: 6px; }
+.operation-detail dd { color: #253858; line-height: 1.6; margin: 0 0 16px; overflow-wrap: anywhere; white-space: pre-wrap; }
 
 @media (max-width: 900px) {
   .workload-page .page-toolbar ::v-deep .el-input { width: 100%; }
@@ -374,6 +398,7 @@ export default {
 <style lang="scss">
 .workload-image-dialog .el-select { width: 100%; }
 .workload-confirm-dialog .el-dialog__body p, .workload-confirm-dialog .el-form-item__label { overflow-wrap: anywhere; }
+.workload-detail-dialog .el-dialog__body { max-height: calc(100vh - 200px); overflow-y: auto; }
 .workload-version-options { max-width: calc(100vw - 32px); }
 .workload-version-options .el-select-dropdown__item { height: auto; min-height: 56px; padding: 8px 16px; line-height: 20px; white-space: normal; }
 .workload-version-options .version-option-tag { overflow-wrap: anywhere; }

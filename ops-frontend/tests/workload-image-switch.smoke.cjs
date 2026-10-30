@@ -20,6 +20,23 @@ const tags = [
   { tag: 'pro11', updated_at: '2026-10-18 11:00:00', digest, selectable: true, is_current: false }
 ]
 
+async function verifyOperationDetail(page, rowIndex, title, expectedFields, absentFields = []) {
+  await page.locator('.operation-table .el-table__fixed-right').getByRole('button', { name: '查看' }).nth(rowIndex).click()
+  const dialog = page.getByRole('dialog', { name: title, exact: true })
+  await dialog.waitFor({ state: 'visible' })
+  const fields = await dialog.locator('.operation-detail').evaluate(element => Object.fromEntries(
+    [...element.querySelectorAll('dt')].map(label => [label.textContent.trim(), label.nextElementSibling.textContent.trim()])
+  ))
+  for (const [label, value] of Object.entries(expectedFields)) assert.equal(fields[label], value, `${title}: ${label}`)
+  for (const label of absentFields) assert.equal(fields[label], undefined, `${title} must not show ${label}`)
+  assert(await dialog.evaluate(element => {
+    const bounds = element.getBoundingClientRect()
+    return bounds.left >= 0 && bounds.right <= window.innerWidth + 1 && element.scrollWidth <= element.clientWidth + 1
+  }), `${title} must fit the viewport`)
+  await dialog.getByRole('button', { name: '关闭', exact: true }).click()
+  await dialog.waitFor({ state: 'hidden' })
+}
+
 async function verifyPolling() {
   const source = fs.readFileSync(path.join(__dirname, '../src/views/containers/WorkloadManagement.vue'), 'utf8')
   const code = source.split('<script>')[1].split('</script>')[0].replace(/^import .+$/gm, '').replace('export default', 'return')
@@ -80,7 +97,8 @@ async function run() {
           writes.push(route.request().postDataJSON())
           data = { id: 1, deployment_name: 'orders-api', operation_type: 'image', status: 'success', container_name: 'api',
             previous_image: oldImage, target_image: targetImage, reason: '验证历史版本回退', previous_replicas: 3, target_replicas: null,
-            created_name: 'local-review', create_time: '2026-10-20 11:00:00', finished_at: '2026-10-20 11:00:05', message: '操作完成' }
+            namespace: 'default', expected_generation: 12, created_name: 'local-review', create_time: '2026-10-20 11:00:00',
+            started_at: '2026-10-20 11:00:01', finished_at: '2026-10-20 11:00:05', message: '操作完成' }
           operations = [data]
         } else throw new Error('Unexpected API in isolated test: ' + url.pathname)
         await route.fulfill({ json: { code: '0000', msg: 'success', data } })
@@ -189,11 +207,30 @@ async function run() {
       assert.equal(writes[0].target_tag, 'pro11')
       assert.equal(writes[0].target_digest, digest)
       assert.equal(writes[0].expected_image, oldImage)
-      await page.locator('.operation-table').getByRole('button', { name: '查看' }).click()
-      assert(await page.getByRole('dialog', { name: '版本切换记录', exact: true }).getByText(targetImage, { exact: true }).isVisible())
+      await verifyOperationDetail(page, 0, '版本切换详情', {
+        '操作编号': '1', '环境 / 命名空间': '生产 / default', '工作负载名称': 'orders-api', '操作类型': '版本切换',
+        '操作时副本数': '3', '容器': 'api', '切换前镜像': oldImage, '目标镜像': targetImage, '操作原因': '验证历史版本回退',
+        '目标 Deployment 版本代数': '12', '状态': '完成', '执行信息': '操作完成', '操作人': 'local-review',
+        '发起时间': '2026-10-20 11:00:00', '开始时间': '2026-10-20 11:00:01', '完成时间': '2026-10-20 11:00:05'
+      }, ['副本变化'])
+      const common = { namespace: 'default', deployment_name: 'orders-api', created_name: 'local-review', create_time: '2026-10-20 11:01:00', started_at: '', finished_at: '', expected_generation: null }
+      operations = [operations[0],
+        { ...common, id: 2, operation_type: 'restart', status: 'interrupted', previous_replicas: 0, message: '后端重启，操作结果未确认' },
+        { ...common, id: 3, operation_type: 'scale', status: 'failed', previous_replicas: 0, target_replicas: 2, message: '等待副本就绪超时' }
+      ]
+      await refresh()
+      await page.waitForFunction(() => document.querySelectorAll('.operation-table .el-table__fixed-right tbody tr').length === 3)
+      await verifyOperationDetail(page, 1, '滚动更新详情', {
+        '操作编号': '2', '工作负载名称': 'orders-api', '操作类型': '滚动更新', '操作时副本数': '0',
+        '状态': '已中断', '执行信息': '后端重启，操作结果未确认', '开始时间': '-', '完成时间': '-'
+      }, ['副本变化', '容器', '切换前镜像', '目标镜像', '操作原因', '目标 Deployment 版本代数'])
+      await verifyOperationDetail(page, 2, '扩缩容详情', {
+        '操作编号': '3', '操作类型': '扩缩容', '副本变化': '0 → 2', '状态': '失败', '执行信息': '等待副本就绪超时'
+      }, ['操作时副本数', '容器', '切换前镜像', '目标镜像', '操作原因'])
+      assert.equal(writes.length, 1, 'viewing all operation details must not trigger additional writes')
       assert.deepEqual(errors, [])
       await context.close()
-      console.log(`Isolated image-switch interaction passed at ${viewport.width}px`)
+      console.log(`Isolated image switch and all operation details passed at ${viewport.width}px`)
     }
     await verifyPolling()
     console.log('Polling retry and page-destruction checks passed')
