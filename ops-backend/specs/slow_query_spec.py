@@ -577,7 +577,7 @@ class SlowQuerySyncTransactionSpec(unittest.TestCase):
         self.assertEqual(normalize_sql(ordinary), normalize_sql(ghost))
         with self.Session() as db:
             fingerprint = SlowQueryFingerprint(
-                fingerprint="a" * 64, normalized_sql=normalize_sql(ordinary), sample_raw_sql=ghost,
+                fingerprint="a" * 64, database_name="market", normalized_sql=normalize_sql(ordinary), sample_raw_sql=ghost,
                 sample_occurred_at=now, first_seen_at=now, last_seen_at=now,
             )
             db.add(fingerprint)
@@ -604,6 +604,65 @@ class SlowQuerySyncTransactionSpec(unittest.TestCase):
                     self.assertEqual(overview["total_query_time"], 13)
                     self.assertEqual(report.detail(fingerprint_id, 7)["event_count"], 2)
                     self.assertEqual(report.list_fingerprints(7, 1, 20)["items"][0]["id"], fingerprint_id)
+
+    def test_empty_lts_database_stays_stored_but_is_hidden_from_governance(self):
+        now = datetime(2026, 9, 14, 11, 20)
+        with self.Session() as db:
+            for key, database, status, group, owner in (
+                ("a", "", "pending", "", ""),
+                ("b", "", "resolved", "隐藏组", "隐藏人"),
+                ("c", "market", "pending", "处置组", "alice"),
+            ):
+                item = SlowQueryFingerprint(
+                    fingerprint=key * 64, instance_id=f"rds-{key}", database_name=database,
+                    normalized_sql="SELECT * FROM `market`.`device`", governance_status=status,
+                    project_group=group, owner=owner, first_seen_at=now, last_seen_at=now,
+                )
+                db.add(item)
+                db.flush()
+                db.add(SlowQueryEvent(
+                    fingerprint_id=item.id, source_key=key * 64,
+                    occurred_at=now, query_time=6,
+                ))
+                if key == "b":
+                    db.add(SlowQueryGovernanceHistory(
+                        fingerprint_id=item.id, status="resolved", owner=owner,
+                        project_group=group, changed_at=now - timedelta(days=1),
+                        observation_window_end=now, effect_status="improved",
+                    ))
+            db.commit()
+            blank_ids = [row.id for row in db.query(SlowQueryFingerprint).filter(
+                SlowQueryFingerprint.database_name == ""
+            ).all()]
+
+        with patch("app.services.slow_query_service.SessionLocal", self.Session), patch(
+            "app.services.slow_query_service.beijing_now", return_value=now
+        ):
+            report = SlowQueryReportService()
+            self.assertEqual(report.overview(7)["event_count"], 1)
+            self.assertEqual(sum(day["event_count"] for day in report.trend(7)), 1)
+            self.assertEqual(report.list_fingerprints(7, 1, 10)["total"], 1)
+            summary = report.governance_summary()
+            self.assertEqual(summary["summary"]["unassigned_group_count"], 0)
+            self.assertEqual(summary["effects_total"], 0)
+            self.assertEqual(report.weekly_project_group_distribution()["summary"]["pending"], 1)
+            filters = report.filters()
+            self.assertNotIn("隐藏组", filters["project_groups"])
+            self.assertNotIn("隐藏人", filters["owners"])
+            self.assertNotIn("rds-a", filters["instances"])
+            with self.assertRaises(ValueError):
+                report.detail(blank_ids[0], 7)
+            with self.assertRaises(ValueError):
+                report.update_governance(blank_ids[0], "processing", "", "", 99)
+            self.assertEqual(report.refresh_unassigned_project_groups(99, "admin"), 0)
+            with self.Session() as db:
+                selection = SlowQueryExportService._selection(db, {
+                    "days": 7, "rank_by": "total_time", "sort_order": "desc",
+                }, db.query(func.max(SlowQueryEvent.id)).scalar())
+            self.assertEqual(len(selection), 1)
+        with self.Session() as db:
+            self.assertEqual(db.query(SlowQueryEvent).count(), 3)
+            self.assertEqual(db.query(SlowQueryFingerprint).count(), 3)
 
     def test_ordinary_lock_sync_keeps_legacy_fingerprint_and_is_idempotent(self):
         now = datetime(2026, 8, 26, 11, 0)

@@ -872,6 +872,7 @@ class SlowQueryReportService:
         try:
             candidates = db.query(SlowQueryFingerprint).filter(
                 SlowQueryFingerprint.governance_status == "pending",
+                SlowQueryFingerprint.database_name != "",
                 SlowQueryFingerprint.project_group == "",
                 SlowQueryFingerprint.owner == "",
                 SlowQueryFingerprint.remark == "",
@@ -975,7 +976,7 @@ class SlowQueryReportService:
         ).subquery()
         query = db.query(stats.c.fingerprint_id).join(
             SlowQueryFingerprint, SlowQueryFingerprint.id == stats.c.fingerprint_id
-        )
+        ).filter(SlowQueryFingerprint.database_name != "")
         if instance_id:
             query = query.filter(SlowQueryFingerprint.instance_id == instance_id)
         if database_name:
@@ -1124,7 +1125,7 @@ class SlowQueryReportService:
             ).subquery()
             query = db.query(SlowQueryFingerprint, active_stats).join(
                 active_stats, active_stats.c.fingerprint_id == SlowQueryFingerprint.id
-            )
+            ).filter(SlowQueryFingerprint.database_name != "")
             if database_name:
                 query = query.filter(SlowQueryFingerprint.database_name == database_name)
             if project_group:
@@ -1179,6 +1180,7 @@ class SlowQueryReportService:
                 SlowQueryGovernanceHistory.status == "resolved",
                 SlowQueryGovernanceHistory.effect_status.in_(("observing", "improved", "recurring")),
                 SlowQueryGovernanceHistory.changed_at >= report_start,
+                SlowQueryFingerprint.database_name != "",
             )
             if database_name:
                 history_query = history_query.filter(SlowQueryFingerprint.database_name == database_name)
@@ -1264,7 +1266,9 @@ class SlowQueryReportService:
                 SlowQueryFingerprint.governance_status,
                 active_stats.c.event_count,
                 active_stats.c.total_query_time,
-            ).join(active_stats, active_stats.c.fingerprint_id == SlowQueryFingerprint.id).all()
+            ).join(active_stats, active_stats.c.fingerprint_id == SlowQueryFingerprint.id).filter(
+                SlowQueryFingerprint.database_name != ""
+            ).all()
             summary = {status: 0 for status in ("pending", "processing", "resolved", "ignored")}
             summary["unassigned_group_count"] = 0
             groups: dict[str, dict[str, Any]] = {}
@@ -1387,7 +1391,9 @@ class SlowQueryReportService:
             if end is not None:
                 stats = stats.filter(SlowQueryEvent.occurred_at < end)
             stats = stats.group_by(SlowQueryEvent.fingerprint_id).subquery()
-            query = db.query(SlowQueryFingerprint, stats).join(stats, stats.c.fingerprint_id == SlowQueryFingerprint.id)
+            query = db.query(SlowQueryFingerprint, stats).join(
+                stats, stats.c.fingerprint_id == SlowQueryFingerprint.id
+            ).filter(SlowQueryFingerprint.database_name != "")
             if instance_id:
                 query = query.filter(SlowQueryFingerprint.instance_id == instance_id)
             if database_name:
@@ -1458,7 +1464,10 @@ class SlowQueryReportService:
     def detail(self, fingerprint_id: int, days: int) -> dict[str, Any]:
         db = SessionLocal()
         try:
-            item = db.query(SlowQueryFingerprint).filter(SlowQueryFingerprint.id == fingerprint_id).first()
+            item = db.query(SlowQueryFingerprint).filter(
+                SlowQueryFingerprint.id == fingerprint_id,
+                SlowQueryFingerprint.database_name != "",
+            ).first()
             if not item:
                 raise ValueError("慢 SQL 指纹不存在")
             start, end = self._window_bounds(days)
@@ -1528,12 +1537,15 @@ class SlowQueryReportService:
             start = self._window_start(settings.slow_query_retention_days)
             base = db.query(SlowQueryFingerprint).join(
                 SlowQueryEvent, SlowQueryEvent.fingerprint_id == SlowQueryFingerprint.id
-            ).filter(SlowQueryEvent.occurred_at >= start)
+            ).filter(
+                SlowQueryEvent.occurred_at >= start,
+                SlowQueryFingerprint.database_name != "",
+            )
             instances = [row[0] for row in base.with_entities(SlowQueryFingerprint.instance_id).filter(
                 SlowQueryFingerprint.instance_id != ""
             ).distinct().order_by(SlowQueryFingerprint.instance_id).all()]
-            active_databases = {row[0] for row in base.with_entities(SlowQueryFingerprint.database_name).filter(
-                SlowQueryFingerprint.database_name != ""
+            active_databases = {row[0] for row in base.with_entities(
+                SlowQueryFingerprint.database_name
             ).distinct().all()}
             history_databases = {row[0] for row in db.query(SlowQueryFingerprint.database_name).join(
                 SlowQueryGovernanceHistory,
@@ -1541,22 +1553,32 @@ class SlowQueryReportService:
             ).filter(SlowQueryFingerprint.database_name != "").distinct().all()}
             current_owners = {
                 row[0].strip() for row in db.query(SlowQueryFingerprint.owner).filter(
-                    SlowQueryFingerprint.owner != ""
+                    SlowQueryFingerprint.owner != "",
+                    SlowQueryFingerprint.database_name != "",
                 ).distinct().all() if row[0].strip()
             }
             history_owners = {
-                row[0].strip() for row in db.query(SlowQueryGovernanceHistory.owner).filter(
-                    SlowQueryGovernanceHistory.owner != ""
+                row[0].strip() for row in db.query(SlowQueryGovernanceHistory.owner).join(
+                    SlowQueryFingerprint,
+                    SlowQueryFingerprint.id == SlowQueryGovernanceHistory.fingerprint_id,
+                ).filter(
+                    SlowQueryGovernanceHistory.owner != "",
+                    SlowQueryFingerprint.database_name != "",
                 ).distinct().all() if row[0].strip()
             }
             current_groups = {
                 row[0].strip() for row in db.query(SlowQueryFingerprint.project_group).filter(
-                    SlowQueryFingerprint.project_group != ""
+                    SlowQueryFingerprint.project_group != "",
+                    SlowQueryFingerprint.database_name != "",
                 ).distinct().all() if row[0].strip()
             }
             history_groups = {
-                row[0].strip() for row in db.query(SlowQueryGovernanceHistory.project_group).filter(
-                    SlowQueryGovernanceHistory.project_group != ""
+                row[0].strip() for row in db.query(SlowQueryGovernanceHistory.project_group).join(
+                    SlowQueryFingerprint,
+                    SlowQueryFingerprint.id == SlowQueryGovernanceHistory.fingerprint_id,
+                ).filter(
+                    SlowQueryGovernanceHistory.project_group != "",
+                    SlowQueryFingerprint.database_name != "",
                 ).distinct().all() if row[0].strip()
             }
             application_groups = {
@@ -1586,7 +1608,10 @@ class SlowQueryReportService:
     ) -> None:
         db = SessionLocal()
         try:
-            item = db.query(SlowQueryFingerprint).filter(SlowQueryFingerprint.id == fingerprint_id).first()
+            item = db.query(SlowQueryFingerprint).filter(
+                SlowQueryFingerprint.id == fingerprint_id,
+                SlowQueryFingerprint.database_name != "",
+            ).first()
             if not item:
                 raise ValueError("慢 SQL 指纹不存在")
             owner = owner.strip()
@@ -1854,7 +1879,9 @@ class SlowQueryExportService:
             stats.c.max_rows_examined,
             stats.c.killed_count,
             stats.c.last_seen_at,
-        ).join(stats, stats.c.fingerprint_id == SlowQueryFingerprint.id)
+        ).join(stats, stats.c.fingerprint_id == SlowQueryFingerprint.id).filter(
+            SlowQueryFingerprint.database_name != ""
+        )
         instance_id = filters.get("instance_id", "")
         database_name = filters.get("database_name", "")
         project_group = str(filters.get("project_group", "")).strip()
