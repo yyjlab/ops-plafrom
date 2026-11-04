@@ -1044,6 +1044,56 @@ class SlowQuerySyncTransactionSpec(unittest.TestCase):
         self.assertEqual(group_result["summary"]["completed_count"], 0)
         self.assertEqual(group_result["effects"][0]["project_group"], "交易组")
 
+    def test_governance_effect_filter_applies_before_pagination_and_preserves_summary(self):
+        now = datetime(2026, 9, 14, 12)
+        with self.Session() as db:
+            for index, effect_status in enumerate(("observing", "improved", "recurring", "improved"), 1):
+                changed_at = now - timedelta(days=index)
+                fingerprint = SlowQueryFingerprint(
+                    fingerprint=f"{index:064x}", database_name="orders",
+                    normalized_sql=f"SELECT * FROM table_{index}", governance_status="resolved",
+                    project_group="交易组", owner="alice", first_seen_at=changed_at, last_seen_at=now,
+                )
+                db.add(fingerprint)
+                db.flush()
+                db.add(SlowQueryEvent(
+                    fingerprint_id=fingerprint.id, source_key=f"filter-{index}",
+                    occurred_at=now - timedelta(hours=1), query_time=3,
+                ))
+                db.add(SlowQueryGovernanceHistory(
+                    fingerprint_id=fingerprint.id, status="resolved", changed_at=changed_at,
+                    project_group="交易组", owner="alice", baseline_event_count=1,
+                    baseline_total_query_time=10, observation_window_end=changed_at + timedelta(days=7),
+                    effect_status=effect_status,
+                ))
+            db.commit()
+
+        with patch("app.services.slow_query_service.SessionLocal", self.Session), patch(
+            "app.services.slow_query_service.beijing_now", return_value=now
+        ):
+            service = SlowQueryReportService()
+            all_rows = service.governance_summary()
+            for status, expected_total in (("observing", 1), ("improved", 2), ("recurring", 1)):
+                with self.subTest(effect_status=status):
+                    filtered = service.governance_summary(effect_status=status)
+                    self.assertEqual(filtered["effects_total"], expected_total)
+                    self.assertEqual({row["effect_status"] for row in filtered["effects"]}, {status})
+                    self.assertEqual(filtered["summary"], all_rows["summary"])
+                    self.assertEqual(filtered["groups"], all_rows["groups"])
+                    self.assertEqual(filtered["owners"], all_rows["owners"])
+            page = service.governance_summary(
+                database_name="orders", project_group="交易组", owner="alice", keyword="table_",
+                effect_status="improved", effects_page=2, effects_page_size=1,
+            )
+            empty = service.governance_summary(effect_status="improved", owner="bob")
+            cleared = service.governance_summary(effect_status="")
+
+        self.assertEqual(page["effects_total"], 2)
+        self.assertEqual([row["normalized_sql"] for row in page["effects"]], ["SELECT * FROM table_4"])
+        self.assertEqual(empty["effects_total"], 0)
+        self.assertEqual(empty["effects"], [])
+        self.assertEqual(cleared["effects_total"], 4)
+
     def test_completed_governance_effect_survives_raw_event_cleanup(self):
         resolved_at = datetime(2026, 8, 1, 12)
         now = datetime(2026, 9, 14, 12)

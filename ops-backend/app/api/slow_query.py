@@ -62,6 +62,7 @@ def governance_summary(
     keyword: str = Query("", max_length=200),
     effects_page: int = Query(1, ge=1),
     effects_page_size: int = Query(10, ge=1, le=100),
+    effect_status: str = Query("", pattern="^(|observing|improved|recurring)$"),
     _=Depends(require_slow_query_access),
 ):
     return ApiResponse.ok(data=SlowQueryReportService().governance_summary(
@@ -72,6 +73,7 @@ def governance_summary(
         owner=owner,
         effects_page=effects_page,
         effects_page_size=effects_page_size,
+        effect_status=effect_status,
     ))
 
 

@@ -1107,6 +1107,7 @@ class SlowQueryReportService:
         project_group: str = "",
         effects_page: int = 1,
         effects_page_size: int = 10,
+        effect_status: str = "",
     ) -> dict[str, Any]:
         """Summarize the current queue and durable outcomes for a governance reporting period."""
         db = SessionLocal()
@@ -1210,6 +1211,8 @@ class SlowQueryReportService:
             summary["observing_count"] = history_query.filter(
                 SlowQueryGovernanceHistory.effect_status == "observing"
             ).count()
+            if effect_status:
+                history_query = history_query.filter(SlowQueryGovernanceHistory.effect_status == effect_status)
             effects_total = history_query.count()
             history_rows = history_query.order_by(
                 SlowQueryGovernanceHistory.changed_at.desc()

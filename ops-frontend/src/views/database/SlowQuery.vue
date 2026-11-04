@@ -203,8 +203,14 @@
             <h3>整改前后效果</h3>
             <span>以{{ governanceSummary.comparison_basis || '当前已解决状态的最后更新时间' }}为基准，对比更新前 7 天和更新后最多 7 天</span>
           </div>
+          <el-select v-model="governanceEffectStatus" class="effect-filter" size="small" clearable placeholder="全部效果" aria-label="筛选整改效果" @change="resetGovernancePage">
+            <el-option label="全部效果" value="" />
+            <el-option label="观察中" value="observing" />
+            <el-option label="已改善" value="improved" />
+            <el-option label="仍需关注" value="recurring" />
+          </el-select>
         </div>
-        <el-table v-loading="loading" :data="governanceSummary.effects || []" class="data-table desktop-table" empty-text="暂无可对比数据；历史已解决记录需重新保存治理状态">
+        <el-table v-loading="loading" :data="governanceSummary.effects || []" class="data-table desktop-table" :empty-text="governanceEffectStatus ? '暂无符合该效果的记录' : '暂无可对比数据；历史已解决记录需重新保存治理状态'">
           <el-table-column label="SQL 模板" min-width="320">
             <template slot-scope="{ row }">
               <button class="sql-link" type="button" @click="openDetail(row)">{{ row.normalized_sql }}</button>
@@ -229,7 +235,7 @@
               <span><small>耗时（前 / 后）</small>{{ formatDuration(row.before_total_query_time) }} / {{ formatDuration(row.after_total_query_time) }}</span>
             </div>
           </div>
-          <div v-if="!loading && !(governanceSummary.effects || []).length" class="empty-mobile">暂无可对比数据；历史已解决记录需重新保存治理状态</div>
+          <div v-if="!loading && !(governanceSummary.effects || []).length" class="empty-mobile">{{ governanceEffectStatus ? '暂无符合该效果的记录' : '暂无可对比数据；历史已解决记录需重新保存治理状态' }}</div>
         </div>
         <pagination v-show="governanceSummary.effects_total" :total="governanceSummary.effects_total" :page.sync="governanceEffectsPage" :limit.sync="governanceEffectsLimit" @pagination="loadGovernance" />
       </section>
@@ -402,6 +408,7 @@ export default {
       governancePeriod: 'quarter',
       governanceProjectGroup: '',
       governanceOwner: '',
+      governanceEffectStatus: '',
       distributionDimension: 'group',
       query: { days: 7, page: 1, limit: 10, instance_id: '', database_name: '', project_group: '', status: '', keyword: '', active_days_min: 0, rank_by: 'total_time', sort_order: 'desc' },
       overview: {}, trend: [], items: [], total: 0, filterOptions: { instances: [], databases: [], owners: [], project_groups: [] },
@@ -561,6 +568,7 @@ export default {
       this.query = { days: 7, page: 1, limit: 10, instance_id: '', database_name: '', project_group: '', status: '', keyword: '', active_days_min: 0, rank_by: 'total_time', sort_order: 'desc' }
       this.governanceProjectGroup = ''
       this.governanceOwner = ''
+      this.governanceEffectStatus = ''
       this.governanceEffectsPage = 1
       if (this.activeView === 'governance') this.loadGovernance()
       else this.loadAll()
@@ -572,6 +580,7 @@ export default {
         project_group: this.activeView === 'issues' ? this.query.project_group : this.governanceProjectGroup,
         owner: this.governanceOwner,
         keyword: this.query.keyword,
+        effect_status: this.governanceEffectStatus,
         effects_page: this.governanceEffectsPage,
         effects_page_size: this.governanceEffectsLimit
       }
@@ -902,6 +911,7 @@ export default {
 .section-heading { justify-content: space-between; margin-bottom: 12px; }
 .section-heading h3 { color: #253858; font-size: 16px; margin: 0 0 5px; }
 .section-heading span, .sql-meta { color: #8492a6; font-size: 12px; }
+.effect-filter { flex-shrink: 0; margin-left: 16px; width: 160px; }
 .trend-chart { height: 200px; width: 100%; }
 .ranking-heading { margin-bottom: 14px; }
 .export-actions { display: flex; gap: 8px; }
@@ -964,6 +974,7 @@ h4 { color: #33415c; font-size: 14px; margin: 18px 0 9px; }
 @media (max-width: 900px) {
   .slow-query-page { padding: 14px; }
   .slow-query-heading, .heading-actions, .section-heading, .distribution-actions { align-items: stretch; flex-direction: column; }
+  .effect-filter { margin: 10px 0 0; width: 100%; }
   .weekly-report-schedule { grid-template-columns: 1fr; }
   .heading-actions { gap: 9px; width: 100%; }
   .heading-actions .el-button { min-height: 40px; width: 100%; }
