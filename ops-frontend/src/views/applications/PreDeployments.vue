@@ -31,6 +31,7 @@
             <div><dt>结果</dt><dd>成功 {{ row.success_count }} / 失败 {{ row.failure_count }}</dd></div>
             <div><dt>耗时</dt><dd>{{ row.duration_label || '-' }}</dd></div>
             <div><dt>创建时间</dt><dd>{{ row.create_time || '-' }}</dd></div>
+            <div class="release-mobile-card-publisher"><dt>发布人</dt><dd>{{ row.triggered_name || '-' }}</dd></div>
           </dl>
           <el-button type="primary" plain class="release-mobile-detail-button" @click="showDetail(row)">查看发布详情</el-button>
         </article>
@@ -138,6 +139,8 @@ export default {
   .release-mobile-card-details div { min-width: 0; }
   .release-mobile-card-details dt { color: #8492a6; font-size: 12px; margin-bottom: 3px; }
   .release-mobile-card-details dd { color: #52627a; font-size: 13px; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .release-mobile-card-publisher { grid-column: 1 / -1; }
+  .release-mobile-card-publisher dd { overflow-wrap: anywhere; white-space: normal; }
   .release-mobile-detail-button { min-height: 40px; width: 100%; }
   .release-mobile-card-message { color: #52627a; font-size: 13px; line-height: 20px; margin: 0; overflow-wrap: anywhere; }
   .release-mobile-check-card .release-mobile-card-message { grid-column: 1 / -1; }
